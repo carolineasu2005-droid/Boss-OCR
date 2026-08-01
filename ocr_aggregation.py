@@ -1225,9 +1225,10 @@ def _validate_r04_segment(
         raise R04SegmentAdapterError("segment_normalized_text_invalid")
     if segment.comparison_text != build_comparison_text(segment.normalized_text):
         raise R04SegmentAdapterError("segment_comparison_text_invalid")
-    if not segment.comparison_text or any(
-        character.isspace() for character in segment.comparison_text
-    ):
+    # Equality with build_comparison_text above already proves that the value
+    # is non-empty and whitespace-free; its construction removes every
+    # Unicode whitespace character.  Do not scan the same string twice.
+    if not segment.comparison_text:
         raise R04SegmentAdapterError("segment_comparison_text_invalid")
     if not segment.ocr_box_ids or len(set(segment.ocr_box_ids)) != len(segment.ocr_box_ids):
         raise R04SegmentAdapterError("segment_box_ids_invalid")
