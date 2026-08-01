@@ -1,6 +1,7 @@
 """Thread-safe, best-effort JSONL persistence for stage-0 OCR records."""
 
 from datetime import datetime
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -26,6 +27,12 @@ from ocr_aggregation import (
     OcrAggregationConfig,
     aggregation_config_digest,
     aggregation_config_snapshot,
+)
+from ocr_similarity import (
+    DEFAULT_OCR_SIMILARITY_CONFIG,
+    OcrSimilarityConfig,
+    canonical_similarity_config,
+    similarity_config_digest,
 )
 
 from ocr_records import (
@@ -96,6 +103,8 @@ class JsonlOcrRecordStore:
         normalization_config: Optional[Mapping[str, Any]] = None,
         aggregation_mode: str = "disabled",
         aggregation_config: Optional[OcrAggregationConfig] = None,
+        similarity_mode: str = "disabled",
+        similarity_config: Optional[OcrSimilarityConfig] = None,
         rule_evaluation_mode: str = RULE_EVALUATION_MODE_LEGACY_SHADOW,
         fsync: bool = False,
         run_id: Optional[str] = None,
@@ -108,6 +117,10 @@ class JsonlOcrRecordStore:
             raise ValueError("aggregation_mode must be disabled or record")
         if aggregation_config is not None and not isinstance(aggregation_config, OcrAggregationConfig):
             raise TypeError("aggregation_config must be an OcrAggregationConfig")
+        if similarity_mode not in ("disabled", "record"):
+            raise ValueError("similarity_mode must be disabled or record")
+        if similarity_config is not None and not isinstance(similarity_config, OcrSimilarityConfig):
+            raise TypeError("similarity_config must be an OcrSimilarityConfig")
 
         self._lock = threading.RLock()
         self._fsync = bool(fsync)
@@ -116,6 +129,9 @@ class JsonlOcrRecordStore:
         self._consecutive_failures = 0
         self._consecutive_failure_limit = consecutive_failure_limit
         self._closed_call_reported = False
+        # A digest gives field-for-field JSONL equivalence without retaining
+        # candidate OCR body in memory after the append operation.
+        self._saved_screen_digests: Dict[str, str] = {}
 
         current = datetime.now().astimezone() if started_at is None else started_at
         started_at_text = timezone_iso(current)
@@ -167,6 +183,11 @@ class JsonlOcrRecordStore:
             normalization_config_digest
             or calculate_normalization_config_digest(config_snapshot)
         )
+        active_similarity_config = similarity_config or DEFAULT_OCR_SIMILARITY_CONFIG
+        similarity_snapshot = (
+            canonical_similarity_config(active_similarity_config)
+            if similarity_mode == "record" else None
+        )
         self.manifest = RunManifest(
             run_id=self.run_id,
             started_at=started_at_text,
@@ -194,6 +215,28 @@ class JsonlOcrRecordStore:
             aggregation_config=(
                 aggregation_config_snapshot(aggregation_config or DEFAULT_OCR_AGGREGATION_CONFIG)
                 if aggregation_mode == "record" else None
+            ),
+            similarity_mode=similarity_mode,
+            similarity_version=(
+                active_similarity_config.similarity_version
+                if similarity_mode == "record" else None
+            ),
+            similarity_config_version=(
+                active_similarity_config.similarity_config_version
+                if similarity_mode == "record" else None
+            ),
+            similarity_config_digest=(
+                similarity_config_digest(similarity_snapshot)
+                if similarity_snapshot is not None else None
+            ),
+            similarity_config=similarity_snapshot,
+            business_short_terms_version=(
+                active_similarity_config.business_short_terms_version
+                if similarity_mode == "record" else None
+            ),
+            business_short_terms_digest=(
+                active_similarity_config.business_short_terms_digest()
+                if similarity_mode == "record" else None
             ),
             data_files={
                 "manifest": RUN_MANIFEST_NAME,
@@ -380,6 +423,9 @@ class JsonlOcrRecordStore:
             )
             if saved:
                 self.manifest.screen_record_count += 1
+                self._saved_screen_digests[record.screen_id] = hashlib.sha256(
+                    json_dumps(record).encode("utf-8")
+                ).hexdigest()
         return saved
 
     def _validate_screen_identity(self, record: OcrScreenRecord) -> None:
@@ -411,23 +457,48 @@ class JsonlOcrRecordStore:
                 raise ScreenManifestIdentityMismatchError(
                     "formal screen aggregation was not attempted in record mode"
                 )
+        else:
+            aggregation_identity = (
+                record.aggregation_version,
+                record.aggregation_config_version,
+                record.aggregation_config_digest,
+            )
+            manifest_aggregation_identity = (
+                self.manifest.aggregation_version,
+                self.manifest.aggregation_config_version,
+                self.manifest.aggregation_config_digest,
+            )
+            if (
+                self.manifest.aggregation_mode != "record"
+                or aggregation_identity != manifest_aggregation_identity
+            ):
+                raise ScreenManifestIdentityMismatchError(
+                    "screen aggregation identity does not match run manifest"
+                )
+        result = record.similarity_result
+        if self.manifest.similarity_mode == "disabled":
+            if result is not None:
+                raise ScreenManifestIdentityMismatchError(
+                    "disabled manifest cannot save a similarity result"
+                )
             return
-        aggregation_identity = (
-            record.aggregation_version,
-            record.aggregation_config_version,
-            record.aggregation_config_digest,
-        )
-        manifest_aggregation_identity = (
-            self.manifest.aggregation_version,
-            self.manifest.aggregation_config_version,
-            self.manifest.aggregation_config_digest,
-        )
-        if (
-            self.manifest.aggregation_mode != "record"
-            or aggregation_identity != manifest_aggregation_identity
-        ):
+        if result is None:
             raise ScreenManifestIdentityMismatchError(
-                "screen aggregation identity does not match run manifest"
+                "record similarity mode requires a completed similarity projection"
+            )
+        screen_similarity_identity = (
+            result.similarity_version,
+            result.similarity_config_version,
+            result.similarity_config_digest,
+        )
+        manifest_similarity_identity = (
+            self.manifest.similarity_version,
+            self.manifest.similarity_config_version,
+            self.manifest.similarity_config_digest,
+        )
+        if screen_similarity_identity != manifest_similarity_identity:
+            raise ScreenManifestIdentityMismatchError(
+                "screen similarity identity does not match run manifest"
             )
 
     def save_candidate(self, document: CandidateOcrDocument) -> bool:
@@ -459,6 +530,34 @@ class JsonlOcrRecordStore:
                     raise ScreenManifestIdentityMismatchError(
                         "candidate aggregation identity does not match run manifest"
                     )
+                if self.manifest.similarity_mode == "disabled":
+                    if document.similarity_summary is not None:
+                        raise ScreenManifestIdentityMismatchError(
+                            "disabled manifest cannot save a similarity summary"
+                        )
+                else:
+                    summary = document.similarity_summary
+                    if summary is None:
+                        raise ScreenManifestIdentityMismatchError(
+                            "record similarity mode requires a candidate summary"
+                        )
+                    if (
+                        summary.similarity_version != self.manifest.similarity_version
+                        or summary.similarity_config_version != self.manifest.similarity_config_version
+                        or summary.similarity_config_digest != self.manifest.similarity_config_digest
+                    ):
+                        raise ScreenManifestIdentityMismatchError(
+                            "candidate similarity identity does not match run manifest"
+                        )
+                for screen in document.screens:
+                    expected_digest = self._saved_screen_digests.get(screen.screen_id)
+                    actual_digest = hashlib.sha256(
+                        json_dumps(screen).encode("utf-8")
+                    ).hexdigest()
+                    if expected_digest is None or actual_digest != expected_digest:
+                        raise ScreenManifestIdentityMismatchError(
+                            "screen JSONL and candidate screen are not identical"
+                        )
             except Exception as exc:
                 self._record_failure("save_candidate", exc, context)
                 return False
@@ -470,6 +569,8 @@ class JsonlOcrRecordStore:
             )
             if saved:
                 self.manifest.candidate_record_count += 1
+            for screen in document.screens:
+                self._saved_screen_digests.pop(screen.screen_id, None)
         return saved
 
     def save_error(

@@ -42,8 +42,12 @@ from ocr_replay import (
     OcrRunReader,
     load_ocr_run,
     replay_candidate_aggregation,
+    replay_candidate_similarity,
     replay_screen_normalization,
 )
+from ocr_similarity_sidecar import similarity_statistics, write_similarity_sidecar
+from ocr_store import JsonlOcrRecordStore
+from ocr_similarity import DEFAULT_OCR_SIMILARITY_CONFIG, OcrSimilarityConfig
 
 
 class OcrRunReaderTests(unittest.TestCase):
@@ -788,6 +792,109 @@ class OcrRunReaderTests(unittest.TestCase):
             issue.supported_versions,
             SUPPORTED_STORAGE_SCHEMA_VERSIONS,
         )
+
+    def test_r06_online_store_replay_and_sidecar_are_identical_for_synthetic_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = JsonlOcrRecordStore(
+                Path(temporary), run_id="run-r06-replay",
+                aggregation_mode="record", similarity_mode="record",
+            )
+            builder = CandidateOcrBuilder(
+                "run-r06-replay", 1, candidate_record_id="candidate-r06-replay",
+                created_at="2026-07-30T12:00:00+08:00",
+                aggregation_mode="record", similarity_mode="record",
+            )
+            screens = []
+            for index, text in enumerate(("历史 C++ 内容", "历史 C++ 内容 新增"), 1):
+                screen_id = "r06-replay-{0}".format(index)
+                item = OCRItem(
+                    text, 0.95,
+                    ((0, 0), (160, 0), (160, 20), (0, 20)),
+                )
+                normalization = normalize_ocr_text((NormalizationBox(
+                    "{0}:box:0".format(screen_id), item.text, item.box, 0,
+                    item.confidence,
+                ),))
+                screens.append(builder.build_screen_record(
+                    (item,), capture_type=CaptureType.FORMAL_SCREEN,
+                    is_formal_screen=True, screen_index=index, screen_id=screen_id,
+                    captured_at="2026-07-30T12:00:0{0}+08:00".format(index),
+                    normalization=normalization, ocr_min_confidence=0.85,
+                ))
+            candidate = builder.finalize(
+                CaptureStatus.COMPLETED, end_reason="existing_flow_completed",
+            )
+            for screen in screens:
+                self.assertTrue(store.save_screen(screen))
+            self.assertTrue(store.save_candidate(candidate))
+            aggregation_replay = replay_candidate_aggregation(candidate, store.manifest)
+            self.assertEqual(aggregation_replay.rebuilt, candidate)
+            replay = replay_candidate_similarity(candidate, store.manifest)
+            self.assertEqual(replay.rebuilt, candidate)
+            with self.assertRaises(OcrReplayError):
+                replay_candidate_similarity(
+                    candidate, store.manifest,
+                    similarity_config=DEFAULT_OCR_SIMILARITY_CONFIG,
+                )
+            tolerant = replay_candidate_similarity(
+                candidate, store.manifest, strict=False,
+                similarity_config=DEFAULT_OCR_SIMILARITY_CONFIG,
+            )
+            self.assertIsNone(tolerant.rebuilt)
+            self.assertEqual(tolerant.issues[0].error_type, "SimilarityConfigOverrideError")
+            sidecar = write_similarity_sidecar(
+                store.run_dir, store.manifest, (candidate,), strict=True,
+            )
+            lines = sidecar.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("r06_sidecar_manifest", lines[0])
+            self.assertNotIn("历史 C++ 内容", "\n".join(lines))
+            statistics = similarity_statistics((candidate,))
+            self.assertEqual(statistics["sample_count"], 2)
+            self.assertNotIn("历史 C++ 内容", str(statistics))
+            overridden = write_similarity_sidecar(
+                store.run_dir,
+                store.manifest,
+                (candidate,),
+                similarity_config=OcrSimilarityConfig(high_similarity_threshold=0.84),
+            )
+            self.assertNotEqual(overridden, sidecar)
+            self.assertEqual(candidate, replay.rebuilt)
+            with self.assertRaises(ValueError):
+                write_similarity_sidecar(store.run_dir, store.manifest, (candidate,))
+            store.close()
+
+    def test_r06_legacy_replay_advances_required_stages_without_guessing(self):
+        builder = CandidateOcrBuilder(
+            "run-replay", 1, candidate_record_id="legacy-r06",
+            created_at="2026-07-30T12:00:00+08:00",
+        )
+        item = OCRItem(
+            "legacy synthetic C++", 0.95,
+            ((0, 0), (160, 0), (160, 20), (0, 20)),
+        )
+        builder.build_screen_record(
+            (item,), capture_type=CaptureType.FORMAL_SCREEN,
+            is_formal_screen=True, screen_index=1, screen_id="legacy-r06-screen",
+            captured_at="2026-07-30T12:00:00+08:00",
+        )
+        raw = builder.finalize(
+            CaptureStatus.COMPLETED, end_reason="existing_flow_completed",
+            completed_at="2026-07-30T12:01:00+08:00",
+        ).to_dict()
+        raw["storage_schema_version"] = LEGACY_STORAGE_SCHEMA_VERSION
+        raw["document_version"] = DOCUMENT_VERSION
+        raw["screens"][0]["storage_schema_version"] = LEGACY_STORAGE_SCHEMA_VERSION
+        legacy = CandidateOcrDocument.from_dict(raw)
+        replay = replay_candidate_similarity(
+            legacy,
+            similarity_config=DEFAULT_OCR_SIMILARITY_CONFIG,
+            aggregation_config=DEFAULT_OCR_AGGREGATION_CONFIG,
+            normalization_config=DEFAULT_OCR_NORMALIZATION_CONFIG,
+        )
+        self.assertIsNotNone(replay.rebuilt)
+        self.assertEqual(replay.rebuilt.storage_schema_version, STORAGE_SCHEMA_VERSION)
+        self.assertIsNotNone(replay.rebuilt.similarity_summary)
 
 
 if __name__ == "__main__":

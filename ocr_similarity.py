@@ -20,6 +20,7 @@ from ocr_records import (
     NormalizationStatus,
     OcrSimilarityResult,
     OcrScreenRecord,
+    R06CandidateSummary,
     ReferenceResolution,
     ReferenceResolutionStatus,
     ReferenceSource,
@@ -661,6 +662,197 @@ class CandidateSimilarityEvaluator:
 
     def clear(self) -> None:
         self._formal.clear(); self._by_text.clear()
+
+    def evaluate(
+        self,
+        current: OcrScreenRecord,
+        candidate_screens_by_id: Mapping[str, OcrScreenRecord],
+        formal_screen_id_by_index: Mapping[int, str],
+        *,
+        explicit_reference_screen_id: Optional[str] = None,
+        source_schema_version: str = "1.3.0",
+    ) -> OcrSimilarityResult:
+        """Evaluate one final R05-projected screen exactly once.
+
+        The builder owns when this method is called.  This context only keeps
+        bounded, candidate-local UI evidence and never performs I/O.
+        """
+
+        resolution = resolve_reference(
+            current,
+            candidate_screens_by_id,
+            formal_screen_id_by_index,
+            explicit_reference_screen_id=explicit_reference_screen_id,
+            source_schema_version=source_schema_version,
+        )
+        reference = (
+            candidate_screens_by_id.get(resolution.reference_screen_id)
+            if resolution.status == ReferenceResolutionStatus.RESOLVED
+            else None
+        )
+        # Include the current formal screen in the bounded exact-text index
+        # before applying UI evidence.  It is never made visible to another
+        # candidate and is cleared by the builder on every exit path.
+        self.add_screen(current)
+        return evaluate_screen_similarity(
+            current,
+            reference,
+            resolution,
+            self,
+            self._config,
+        )
+
+
+def _result_identity(config: OcrSimilarityConfig) -> dict[str, Optional[str]]:
+    return {
+        "similarity_version": config.similarity_version,
+        "similarity_config_version": config.similarity_config_version,
+        "similarity_config_digest": similarity_config_digest(config),
+    }
+
+
+def _base_similarity_result(
+    resolution: ReferenceResolution,
+    config: OcrSimilarityConfig,
+    *,
+    status: SimilarityStatus,
+    reference: Optional[OcrScreenRecord] = None,
+    warning_codes: Tuple[str, ...] = (),
+) -> OcrSimilarityResult:
+    """Create the sole R06 nested-result authority without any projection."""
+
+    return OcrSimilarityResult(
+        similarity_status=status,
+        reference_screen_id=resolution.reference_screen_id,
+        reference_screen_index=resolution.reference_screen_index,
+        reference_capture_type=resolution.reference_capture_type,
+        reference_source=resolution.reference_source,
+        reference_fingerprint_version=(
+            reference.fingerprint_version if reference is not None else None
+        ),
+        reference_exact_hash=(reference.exact_hash if reference is not None else None),
+        comparison_class=ComparisonClass.EMPTY_OR_UNAVAILABLE,
+        warning_codes=_warning_codes(*resolution.warning_codes, *warning_codes),
+        **_result_identity(config),
+    )
+
+
+def failed_similarity_result(
+    resolution: ReferenceResolution,
+    config: OcrSimilarityConfig = DEFAULT_OCR_SIMILARITY_CONFIG,
+) -> OcrSimilarityResult:
+    """Return the fixed, content-free fail-open view used by the builder."""
+
+    return _base_similarity_result(
+        resolution,
+        config,
+        status=SimilarityStatus.FAILED,
+        warning_codes=("evaluation_failed",),
+    )
+
+
+def empty_similarity_summary(
+    config: OcrSimilarityConfig = DEFAULT_OCR_SIMILARITY_CONFIG,
+) -> R06CandidateSummary:
+    """Build the legal record-mode summary for a candidate with zero screens."""
+
+    identity = _result_identity(config)
+    return R06CandidateSummary(
+        **identity,
+        screen_count=0,
+        not_attempted_screen_count=0,
+        completed_screen_count=0,
+        partial_screen_count=0,
+        failed_screen_count=0,
+        unavailable_screen_count=0,
+        no_reference_screen_count=0,
+        exact_same_screen_count=0,
+        high_similarity_with_effective_new_screen_count=0,
+        high_similarity_without_effective_new_screen_count=0,
+        changed_with_effective_new_screen_count=0,
+        changed_without_effective_new_screen_count=0,
+        empty_or_unavailable_screen_count=0,
+        uncertain_screen_count=0,
+        effective_present_screen_count=0,
+        effective_possible_screen_count=0,
+        effective_none_screen_count=0,
+        effective_unavailable_screen_count=0,
+        warning_count=0,
+    )
+
+
+def evaluate_screen_similarity(
+    current: OcrScreenRecord,
+    reference: Optional[OcrScreenRecord],
+    resolution: ReferenceResolution,
+    candidate_context: CandidateSimilarityEvaluator,
+    config: OcrSimilarityConfig = DEFAULT_OCR_SIMILARITY_CONFIG,
+) -> OcrSimilarityResult:
+    """Compose frozen R03--R06 pure stages for one already-finalized screen.
+
+    This function deliberately consumes the persisted R04/R05 projection.  It
+    neither calls OCR nor rebuilds R04/R05, and is shared by online and replay
+    callers.
+    """
+
+    if not isinstance(current, OcrScreenRecord):
+        raise TypeError("similarity current record is invalid")
+    if not isinstance(resolution, ReferenceResolution):
+        raise TypeError("similarity reference resolution is invalid")
+    if not isinstance(candidate_context, CandidateSimilarityEvaluator):
+        raise TypeError("similarity candidate context is invalid")
+    if not isinstance(config, OcrSimilarityConfig):
+        raise TypeError("similarity config has an invalid contract")
+
+    if resolution.status == ReferenceResolutionStatus.NO_REFERENCE:
+        result = _base_similarity_result(
+            resolution, config, status=SimilarityStatus.NO_REFERENCE
+        )
+    elif resolution.status == ReferenceResolutionStatus.UNAVAILABLE or reference is None:
+        result = _base_similarity_result(
+            resolution, config, status=SimilarityStatus.UNAVAILABLE
+        )
+    else:
+        signals = compute_pair_similarity_signals(current, reference, config)
+        status = (
+            SimilarityStatus.UNAVAILABLE
+            if "r04_not_completed" in signals.warning_codes
+            else SimilarityStatus.PARTIAL
+            if "comparison_text_too_long" in signals.warning_codes
+            else SimilarityStatus.COMPLETED
+        )
+        result = replace(
+            _base_similarity_result(
+                resolution,
+                config,
+                status=status,
+                reference=reference,
+                warning_codes=signals.warning_codes,
+            ),
+            exact_same=signals.exact_same,
+            similarity_score=signals.similarity_score,
+            ngram_scores=signals.ngram_scores,
+            current_simhash=signals.current_simhash,
+            reference_simhash=signals.reference_simhash,
+            simhash_hamming_distance=signals.simhash_hamming_distance,
+            simhash_similarity_score=signals.simhash_similarity_score,
+            comparison_class=(
+                ComparisonClass.UNCERTAIN
+                if status == SimilarityStatus.PARTIAL
+                else ComparisonClass.EMPTY_OR_UNAVAILABLE
+            ),
+        )
+
+    accounting = compute_r05_accounting(current, config)
+    result = apply_r05_accounting(result, accounting)
+    evaluation = evaluate_effective_new(current, candidate_context, config)
+    return apply_effective_new(
+        result,
+        current,
+        evaluation,
+        reference=reference,
+        config=config,
+    )
 
 
 def evaluate_effective_new(

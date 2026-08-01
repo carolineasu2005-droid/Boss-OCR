@@ -20,10 +20,14 @@ from ocr_records import (
     OcrScreenRecord,
     OcrTextSegment,
     ProcessingStatus,
+    ReferenceResolution,
+    ReferenceResolutionStatus,
+    ReferenceSource,
     STORAGE_SCHEMA_VERSION,
     timezone_iso,
     validate_timezone_iso,
     recompute_normalization_summary,
+    recompute_similarity_summary,
 )
 from ocr_aggregation import (
     AGGREGATION_CONFIG_VERSION,
@@ -42,6 +46,14 @@ from ocr_normalization import (
     RAW_TEXT_SOURCE_DERIVED_BOXES,
     TextNormalizationResult,
     build_comparison_text,
+)
+from ocr_similarity import (
+    DEFAULT_OCR_SIMILARITY_CONFIG,
+    R06_SIMILARITY_MODE,
+    CandidateSimilarityEvaluator,
+    OcrSimilarityConfig,
+    empty_similarity_summary,
+    failed_similarity_result,
 )
 from ocr_text import OCRItem
 
@@ -268,6 +280,8 @@ class CandidateOcrBuilder:
         metadata: Optional[Mapping[str, Any]] = None,
         aggregation_mode: str = R05_AGGREGATION_MODE,
         aggregation_config: OcrAggregationConfig = DEFAULT_OCR_AGGREGATION_CONFIG,
+        similarity_mode: str = R06_SIMILARITY_MODE,
+        similarity_config: OcrSimilarityConfig = DEFAULT_OCR_SIMILARITY_CONFIG,
     ) -> None:
         if sequence_number < 1:
             raise ValueError("sequence_number must be at least 1")
@@ -280,8 +294,14 @@ class CandidateOcrBuilder:
             raise ValueError("aggregation_mode must be disabled or record")
         if not isinstance(aggregation_config, OcrAggregationConfig):
             raise TypeError("aggregation_config must be an OcrAggregationConfig")
+        if similarity_mode not in ("disabled", "record"):
+            raise ValueError("similarity_mode must be disabled or record")
+        if not isinstance(similarity_config, OcrSimilarityConfig):
+            raise TypeError("similarity_config must be an OcrSimilarityConfig")
         self.aggregation_mode = aggregation_mode
         self.aggregation_config = aggregation_config
+        self.similarity_mode = similarity_mode
+        self.similarity_config = similarity_config
         self._aggregator = (
             CandidateDocumentAggregator(
                 self.run_id, self.candidate_record_id, aggregation_config, mode="record"
@@ -289,6 +309,17 @@ class CandidateOcrBuilder:
             if aggregation_mode == "record" else None
         )
         self._screens: List[OcrScreenRecord] = []
+        # Disabled mode must return before the context/evaluator exists.  This
+        # is intentionally separate from the R05 aggregator construction.
+        self._similarity_evaluator = (
+            CandidateSimilarityEvaluator(
+                self.run_id,
+                self.candidate_record_id,
+                similarity_config,
+            )
+            if similarity_mode == "record"
+            else None
+        )
         self._attempts: Dict[Tuple[str, Optional[int]], int] = {}
         self._finalized = False
 
@@ -305,6 +336,17 @@ class CandidateOcrBuilder:
             raise CandidateBuilderFinalizedError(
                 "candidate OCR builder is already finalized"
             )
+
+    def _release_candidate_context(self) -> None:
+        """Release bounded R05/R06 state on every finalize exit path."""
+
+        self._screens.clear()
+        self._attempts.clear()
+        self._aggregator = None
+        if self._similarity_evaluator is not None:
+            self._similarity_evaluator.clear()
+        self._similarity_evaluator = None
+        self._finalized = True
 
     @staticmethod
     def _attempt_key(
@@ -354,6 +396,7 @@ class CandidateOcrBuilder:
         ocr_min_confidence: Optional[float] = None,
         confidence_threshold_source: str = "run_manifest",
         rule_comparison: Optional[Any] = None,
+        explicit_reference_screen_id: Optional[str] = None,
     ) -> OcrScreenRecord:
         """Build and retain one evidence record in engine-return order."""
 
@@ -480,10 +523,101 @@ class CandidateOcrBuilder:
                     record, aggregation_result, self.aggregation_config
                 )
             )
+        record = self._apply_similarity(
+            record,
+            explicit_reference_screen_id=explicit_reference_screen_id,
+        )
         self._screens.append(record)
         return record
 
-    def add_screen(self, record: OcrScreenRecord) -> None:
+    def _reference_maps(
+        self,
+    ) -> Tuple[Dict[str, OcrScreenRecord], Dict[int, str]]:
+        """Build identity maps without trusting list/JSONL ordering."""
+
+        by_id: Dict[str, OcrScreenRecord] = {}
+        formal_by_index: Dict[int, str] = {}
+        for position, screen in enumerate(self._screens):
+            key = screen.screen_id
+            if key in by_id:
+                # A non-identity key deliberately makes the pure resolver
+                # reject the candidate rather than silently selecting one.
+                key = "{0}#duplicate-{1}".format(key, position)
+            by_id[key] = screen
+            if (
+                screen.capture_type == CaptureType.FORMAL_SCREEN
+                and screen.is_formal_screen is True
+                and isinstance(screen.screen_index, int)
+                and screen.screen_index not in formal_by_index
+            ):
+                formal_by_index[screen.screen_index] = screen.screen_id
+        return by_id, formal_by_index
+
+    def _failed_similarity_projection(self, record: OcrScreenRecord) -> OcrScreenRecord:
+        source = (
+            ReferenceSource.FORMAL_PREVIOUS_INDEX
+            if record.capture_type == CaptureType.FORMAL_SCREEN and record.is_formal_screen
+            else ReferenceSource.EXPLICIT_RECORD
+        )
+        resolution = ReferenceResolution(
+            ReferenceResolutionStatus.UNAVAILABLE,
+            None,
+            None,
+            None,
+            source,
+            ("evaluation_failed",),
+        )
+        result = failed_similarity_result(resolution, self.similarity_config)
+        return replace(
+            record,
+            similarity_hash=result.current_simhash,
+            similarity_score=result.similarity_score,
+            overlap_ratio=result.overlap_ratio,
+            new_text_ratio=result.new_text_ratio,
+            has_effective_new_text=result.has_effective_new_text,
+            similarity_version=result.similarity_version,
+            similarity_result=result,
+        )
+
+    def _apply_similarity(
+        self,
+        record: OcrScreenRecord,
+        *,
+        explicit_reference_screen_id: Optional[str] = None,
+    ) -> OcrScreenRecord:
+        """Run the sole online R06 call after the final R05 projection."""
+
+        if self._similarity_evaluator is None:
+            return record
+        try:
+            by_id, formal_by_index = self._reference_maps()
+            result = self._similarity_evaluator.evaluate(
+                record,
+                by_id,
+                formal_by_index,
+                explicit_reference_screen_id=explicit_reference_screen_id,
+                source_schema_version=STORAGE_SCHEMA_VERSION,
+            )
+        except Exception:
+            # No retry is permitted: R06 remains a single best-effort pass.
+            return self._failed_similarity_projection(record)
+        return replace(
+            record,
+            similarity_hash=result.current_simhash,
+            similarity_score=result.similarity_score,
+            overlap_ratio=result.overlap_ratio,
+            new_text_ratio=result.new_text_ratio,
+            has_effective_new_text=result.has_effective_new_text,
+            similarity_version=result.similarity_version,
+            similarity_result=result,
+        )
+
+    def add_screen(
+        self,
+        record: OcrScreenRecord,
+        *,
+        explicit_reference_screen_id: Optional[str] = None,
+    ) -> None:
         self._require_active()
         if record.run_id != self.run_id:
             raise ValueError("screen run_id does not match builder")
@@ -498,6 +632,10 @@ class CandidateOcrBuilder:
                     record, aggregation_result, self.aggregation_config
                 )
             )
+        record = self._apply_similarity(
+            record,
+            explicit_reference_screen_id=explicit_reference_screen_id,
+        )
         self._screens.append(record)
 
     def finalize(
@@ -601,31 +739,49 @@ class CandidateOcrBuilder:
                     "aggregation_summary": None,
                     "aggregation_version": AGGREGATION_VERSION,
                 }
-        document = CandidateOcrDocument(
-            run_id=self.run_id,
-            candidate_record_id=self.candidate_record_id,
-            sequence_number=self.sequence_number,
-            created_at=self.created_at,
-            completed_at=_timestamp_text(completed_at),
-            capture_status=capture_status,
-            screens=screens,
-            capture_summary=summary,
-            normalization_summary=recompute_normalization_summary(screens),
-            versions={
-                "normalization": (
-                    next(iter(normalization_versions))
-                    if normalization_versions
-                    else None
-                ),
-                "aggregation": aggregation_fields.pop("aggregation_version"),
-                "similarity": None,
-                "dynamic_end": None,
-            },
-            metadata=document_metadata,
-            **aggregation_fields,
-        )
-        self._screens.clear()
-        self._attempts.clear()
-        self._aggregator = None
-        self._finalized = True
+        if self._similarity_evaluator is None:
+            similarity_summary = (
+                recompute_similarity_summary(screens)
+                if screens and all(screen.similarity_result is not None for screen in screens)
+                else None
+            )
+        else:
+            similarity_summary = (
+                recompute_similarity_summary(screens)
+                if screens
+                else empty_similarity_summary(self.similarity_config)
+            )
+        try:
+            document = CandidateOcrDocument(
+                run_id=self.run_id,
+                candidate_record_id=self.candidate_record_id,
+                sequence_number=self.sequence_number,
+                created_at=self.created_at,
+                completed_at=_timestamp_text(completed_at),
+                capture_status=capture_status,
+                screens=screens,
+                capture_summary=summary,
+                normalization_summary=recompute_normalization_summary(screens),
+                versions={
+                    "normalization": (
+                        next(iter(normalization_versions))
+                        if normalization_versions
+                        else None
+                    ),
+                    "aggregation": aggregation_fields.pop("aggregation_version"),
+                    "similarity": (
+                        self.similarity_config.similarity_version
+                        if self._similarity_evaluator is not None
+                        else None
+                    ),
+                    "dynamic_end": None,
+                },
+                metadata=document_metadata,
+                similarity_summary=similarity_summary,
+                **aggregation_fields,
+            )
+        except Exception:
+            self._release_candidate_context()
+            raise
+        self._release_candidate_context()
         return document

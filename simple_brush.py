@@ -60,6 +60,10 @@ from ocr_detector import (
 )
 from ocr_text import parse_keyword_rules
 from ocr_candidate import CandidateOcrBuilder, R05_AGGREGATION_MODE
+from ocr_similarity import (
+    DEFAULT_OCR_SIMILARITY_CONFIG,
+    R06_SIMILARITY_MODE,
+)
 from ocr_normalization import (
     DEFAULT_OCR_NORMALIZATION_CONFIG,
     NORMALIZATION_VERSION,
@@ -665,6 +669,8 @@ def create_ocr_record_store():
         normalization_config=snapshot,
         rule_evaluation_mode=R04_RULE_EVALUATION_MODE,
         aggregation_mode=R05_AGGREGATION_MODE,
+        similarity_mode=R06_SIMILARITY_MODE,
+        similarity_config=DEFAULT_OCR_SIMILARITY_CONFIG,
     )
 
 
@@ -711,6 +717,8 @@ def start_candidate_ocr_recording(
             "total_viewed_before": total_viewed,
         },
         aggregation_mode=R05_AGGREGATION_MODE,
+        similarity_mode=R06_SIMILARITY_MODE,
+        similarity_config=DEFAULT_OCR_SIMILARITY_CONFIG,
     )
     recorded_observation_ids = {}
     return current_candidate_builder

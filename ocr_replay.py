@@ -24,20 +24,35 @@ from ocr_aggregation import (
     aggregation_screen_record_fields,
     restore_aggregation_config,
 )
+from ocr_similarity import (
+    DEFAULT_OCR_SIMILARITY_CONFIG,
+    CandidateSimilarityEvaluator,
+    OcrSimilarityConfig,
+    empty_similarity_summary,
+    failed_similarity_result,
+    similarity_config_digest,
+    similarity_config_from_snapshot,
+)
 
 from ocr_records import (
     CandidateOcrDocument,
+    CaptureType,
     DocumentBuildStatus,
+    DOCUMENT_VERSION,
     LEGACY_STORAGE_SCHEMA_VERSION,
     R04_STORAGE_SCHEMA_VERSION,
     NormalizationStatus,
     OcrScreenRecord,
+    ReferenceResolution,
+    ReferenceResolutionStatus,
+    ReferenceSource,
     RecordVersionError,
     RunManifest,
     STORAGE_SCHEMA_VERSION,
     SUPPORTED_DOCUMENT_VERSIONS,
     SUPPORTED_STORAGE_SCHEMA_VERSIONS,
     validate_record_version,
+    recompute_similarity_summary,
 )
 from ocr_store import (
     CANDIDATES_NAME,
@@ -305,6 +320,16 @@ class CandidateAggregationReplay:
     issues: Tuple[ReplayIssue, ...] = ()
 
 
+@dataclass(frozen=True)
+class CandidateSimilarityReplay:
+    """In-memory R06 rebuild; the source candidate and source files stay immutable."""
+
+    source: CandidateOcrDocument
+    rebuilt: Optional[CandidateOcrDocument]
+    config_source: str
+    issues: Tuple[ReplayIssue, ...] = ()
+
+
 class _ReplayContractError(ValueError):
     def __init__(self, error_type: str) -> None:
         self.error_type = error_type
@@ -545,6 +570,269 @@ def _candidate_replay_issue(error_type: str) -> ReplayIssue:
     return ReplayIssue(Path("<candidate-aggregation-replay>"), 0, error_type)
 
 
+def _candidate_similarity_replay_error(error_type: str) -> OcrReplayError:
+    return OcrReplayError(Path("<candidate-similarity-replay>"), 0, error_type)
+
+
+def _candidate_similarity_replay_issue(error_type: str) -> ReplayIssue:
+    return ReplayIssue(Path("<candidate-similarity-replay>"), 0, error_type)
+
+
+def _replay_reference_maps(
+    screens: Tuple[OcrScreenRecord, ...],
+) -> Tuple[Dict[str, OcrScreenRecord], Dict[int, str]]:
+    """Build resolver maps by persisted identity, not JSONL order."""
+
+    by_id: Dict[str, OcrScreenRecord] = {}
+    formal_by_index: Dict[int, str] = {}
+    for position, screen in enumerate(screens):
+        key = screen.screen_id
+        if key in by_id:
+            key = "{0}#duplicate-{1}".format(key, position)
+        by_id[key] = screen
+        if (
+            screen.capture_type == CaptureType.FORMAL_SCREEN
+            and screen.is_formal_screen is True
+            and isinstance(screen.screen_index, int)
+            and screen.screen_index not in formal_by_index
+        ):
+            formal_by_index[screen.screen_index] = screen.screen_id
+    return by_id, formal_by_index
+
+
+def _failed_similarity_projection(
+    screen: OcrScreenRecord,
+    config: OcrSimilarityConfig,
+) -> OcrScreenRecord:
+    source = (
+        ReferenceSource.FORMAL_PREVIOUS_INDEX
+        if screen.capture_type == CaptureType.FORMAL_SCREEN and screen.is_formal_screen
+        else ReferenceSource.EXPLICIT_RECORD
+    )
+    result = failed_similarity_result(
+        ReferenceResolution(
+            ReferenceResolutionStatus.UNAVAILABLE,
+            None,
+            None,
+            None,
+            source,
+            ("evaluation_failed",),
+        ),
+        config,
+    )
+    return replace(
+        screen,
+        storage_schema_version=STORAGE_SCHEMA_VERSION,
+        similarity_hash=result.current_simhash,
+        similarity_score=result.similarity_score,
+        overlap_ratio=result.overlap_ratio,
+        new_text_ratio=result.new_text_ratio,
+        has_effective_new_text=result.has_effective_new_text,
+        similarity_version=result.similarity_version,
+        similarity_result=result,
+    )
+
+
+def _evaluate_r06_screens(
+    screens: Tuple[OcrScreenRecord, ...],
+    config: OcrSimilarityConfig,
+) -> Tuple[OcrScreenRecord, ...]:
+    """Use the exact online evaluator/context without changing screen order."""
+
+    if not screens:
+        return ()
+    run_ids = {screen.run_id for screen in screens}
+    candidate_ids = {screen.candidate_record_id for screen in screens}
+    if len(run_ids) != 1 or len(candidate_ids) != 1:
+        raise _ReplayContractError("CandidateScreenIdentityMismatchError")
+    evaluator = CandidateSimilarityEvaluator(
+        next(iter(run_ids)), next(iter(candidate_ids)), config
+    )
+    rebuilt = []
+    try:
+        for screen in screens:
+            by_id, formal_by_index = _replay_reference_maps(tuple(rebuilt))
+            try:
+                result = evaluator.evaluate(
+                    screen,
+                    by_id,
+                    formal_by_index,
+                    source_schema_version=STORAGE_SCHEMA_VERSION,
+                )
+                rebuilt.append(replace(
+                    screen,
+                    storage_schema_version=STORAGE_SCHEMA_VERSION,
+                    similarity_hash=result.current_simhash,
+                    similarity_score=result.similarity_score,
+                    overlap_ratio=result.overlap_ratio,
+                    new_text_ratio=result.new_text_ratio,
+                    has_effective_new_text=result.has_effective_new_text,
+                    similarity_version=result.similarity_version,
+                    similarity_result=result,
+                ))
+            except Exception:
+                rebuilt.append(_failed_similarity_projection(screen, config))
+        return tuple(rebuilt)
+    finally:
+        evaluator.clear()
+
+
+def _similarity_document(
+    candidate: CandidateOcrDocument,
+    screens: Tuple[OcrScreenRecord, ...],
+    config: OcrSimilarityConfig,
+) -> CandidateOcrDocument:
+    summary = (
+        recompute_similarity_summary(screens)
+        if screens else empty_similarity_summary(config)
+    )
+    versions = dict(candidate.versions)
+    versions["similarity"] = config.similarity_version
+    return replace(
+        candidate,
+        storage_schema_version=STORAGE_SCHEMA_VERSION,
+        screens=screens,
+        similarity_summary=summary,
+        versions=versions,
+    )
+
+
+def _r05_rebuild_for_similarity(
+    candidate: CandidateOcrDocument,
+    config: OcrAggregationConfig,
+) -> CandidateOcrDocument:
+    """The mandatory R05 predecessor for 1.0/1.1 R06 replay."""
+
+    builder = CandidateOcrBuilder(
+        candidate.run_id,
+        candidate.sequence_number,
+        candidate_record_id=candidate.candidate_record_id,
+        created_at=candidate.created_at,
+        metadata=candidate.metadata,
+        aggregation_mode="record",
+        aggregation_config=config,
+        similarity_mode="disabled",
+    )
+    for screen in candidate.screens:
+        builder.add_screen(screen)
+    return builder.finalize(
+        candidate.capture_status,
+        end_reason=candidate.capture_summary.end_reason,
+        abort_reason=candidate.capture_summary.abort_reason,
+        completed_at=candidate.completed_at,
+    )
+
+
+def replay_candidate_similarity(
+    candidate: CandidateOcrDocument,
+    manifest: Optional[RunManifest] = None,
+    *,
+    strict: bool = True,
+    similarity_config: Optional[OcrSimilarityConfig] = None,
+    aggregation_config: Optional[OcrAggregationConfig] = None,
+    normalization_config: Optional[OcrNormalizationConfig] = None,
+) -> CandidateSimilarityReplay:
+    """Replay R06 with its exact online evaluator and explicit history.
+
+    Older records advance through their missing R04/R05 stages in memory.  No
+    source JSONL object, manifest, candidate, or screen is changed.
+    """
+
+    try:
+        if not isinstance(candidate, CandidateOcrDocument):
+            raise _ReplayContractError("InvalidCandidateSimilarityInputError")
+        storage_version = candidate.storage_schema_version
+        if storage_version == STORAGE_SCHEMA_VERSION:
+            if not isinstance(manifest, RunManifest) or manifest.storage_schema_version != STORAGE_SCHEMA_VERSION:
+                raise _ReplayContractError("ManifestSchemaMismatchError")
+            if manifest.run_id != candidate.run_id:
+                raise _ReplayContractError("ManifestRunMismatchError")
+            if manifest.similarity_mode == "disabled":
+                if candidate.similarity_summary is not None or any(
+                    screen.similarity_result is not None for screen in candidate.screens
+                ):
+                    raise _ReplayContractError("DisabledSimilarityMismatchError")
+                return CandidateSimilarityReplay(candidate, candidate, "manifest_disabled", ())
+            if manifest.similarity_mode != "record" or similarity_config is not None:
+                raise _ReplayContractError("SimilarityConfigOverrideError")
+            try:
+                config = similarity_config_from_snapshot(manifest.similarity_config)
+            except Exception as exc:
+                raise _ReplayContractError("ManifestSimilarityConfigError") from exc
+            if (
+                manifest.similarity_config_digest != similarity_config_digest(manifest.similarity_config)
+                or manifest.similarity_version != config.similarity_version
+                or manifest.similarity_config_version != config.similarity_config_version
+            ):
+                raise _ReplayContractError("ManifestSimilarityConfigMismatchError")
+            rebuilt = _similarity_document(
+                candidate, _evaluate_r06_screens(candidate.screens, config), config
+            )
+            if rebuilt != candidate:
+                raise _ReplayContractError("SimilarityReplayMismatchError")
+            return CandidateSimilarityReplay(candidate, rebuilt, "manifest", ())
+        if similarity_config is None:
+            raise _ReplayContractError("HistoricalSimilarityConfigRequiredError")
+        if storage_version == "1.2.0":
+            rebuilt = _similarity_document(
+                candidate, _evaluate_r06_screens(candidate.screens, similarity_config), similarity_config
+            )
+            return CandidateSimilarityReplay(candidate, rebuilt, "caller_config", ())
+        if aggregation_config is None:
+            raise _ReplayContractError("HistoricalAggregationConfigRequiredError")
+        if storage_version == "1.1.0":
+            r05_candidate = _r05_rebuild_for_similarity(candidate, aggregation_config)
+            rebuilt = _similarity_document(
+                r05_candidate,
+                _evaluate_r06_screens(r05_candidate.screens, similarity_config),
+                similarity_config,
+            )
+            return CandidateSimilarityReplay(candidate, rebuilt, "caller_config", ())
+        if storage_version == "1.0.0":
+            if normalization_config is None:
+                raise _ReplayContractError("HistoricalNormalizationConfigRequiredError")
+            normalized = tuple(
+                replay_screen_normalization(screen, config=normalization_config).normalized
+                for screen in candidate.screens
+            )
+            r04_candidate = CandidateOcrDocument(
+                run_id=candidate.run_id,
+                candidate_record_id=candidate.candidate_record_id,
+                sequence_number=candidate.sequence_number,
+                created_at=candidate.created_at,
+                completed_at=candidate.completed_at,
+                capture_status=candidate.capture_status,
+                screens=normalized,
+                capture_summary=candidate.capture_summary,
+                document_version=DOCUMENT_VERSION,
+                storage_schema_version=R04_STORAGE_SCHEMA_VERSION,
+                versions={
+                    "normalization": (
+                        normalized[0].normalization_version if normalized else None
+                    ),
+                },
+                metadata=candidate.metadata,
+            )
+            r05_candidate = _r05_rebuild_for_similarity(r04_candidate, aggregation_config)
+            rebuilt = _similarity_document(
+                r05_candidate,
+                _evaluate_r06_screens(r05_candidate.screens, similarity_config),
+                similarity_config,
+            )
+            return CandidateSimilarityReplay(candidate, rebuilt, "caller_config", ())
+        raise _ReplayContractError("UnsupportedStorageSchemaError")
+    except Exception as exc:
+        error_type = exc.error_type if isinstance(exc, _ReplayContractError) else type(exc).__name__
+        if strict:
+            raise _candidate_similarity_replay_error(error_type) from exc
+        return CandidateSimilarityReplay(
+            candidate,
+            None,
+            "unavailable",
+            (_candidate_similarity_replay_issue(error_type),),
+        )
+
+
 def _tolerant_candidate_rebuild(
     candidate: CandidateOcrDocument,
     config: OcrAggregationConfig,
@@ -657,6 +945,8 @@ def replay_candidate_aggregation(
             raise _ReplayContractError("InvalidCandidateAggregationInputError")
         if candidate.run_id != manifest.run_id:
             raise _ReplayContractError("ManifestRunMismatchError")
+        similarity_mode = "disabled"
+        similarity_config = DEFAULT_OCR_SIMILARITY_CONFIG
         if candidate.storage_schema_version == STORAGE_SCHEMA_VERSION:
             if manifest.storage_schema_version != STORAGE_SCHEMA_VERSION:
                 raise _ReplayContractError("ManifestSchemaMismatchError")
@@ -676,6 +966,29 @@ def replay_candidate_aggregation(
                 or candidate.aggregation_config_digest != manifest.aggregation_config_digest
             ):
                 raise _ReplayContractError("ManifestAggregationConfigMismatchError")
+            if manifest.similarity_mode == "record":
+                try:
+                    similarity_config = similarity_config_from_snapshot(
+                        manifest.similarity_config
+                    )
+                except Exception as exc:
+                    raise _ReplayContractError(
+                        "ManifestSimilarityConfigError"
+                    ) from exc
+                if (
+                    manifest.similarity_config_digest
+                    != similarity_config_digest(manifest.similarity_config)
+                    or candidate.similarity_summary is None
+                ):
+                    raise _ReplayContractError(
+                        "ManifestSimilarityConfigMismatchError"
+                    )
+                similarity_mode = "record"
+            elif manifest.similarity_mode == "disabled":
+                if candidate.similarity_summary is not None:
+                    raise _ReplayContractError("DisabledSimilarityMismatchError")
+            else:
+                raise _ReplayContractError("ManifestSimilarityModeError")
             config_source = "manifest"
         elif candidate.storage_schema_version == R04_STORAGE_SCHEMA_VERSION:
             if aggregation_config is None:
@@ -711,6 +1024,8 @@ def replay_candidate_aggregation(
             metadata=candidate.metadata,
             aggregation_mode="record",
             aggregation_config=config,
+            similarity_mode=similarity_mode,
+            similarity_config=similarity_config,
         )
         for screen in candidate.screens:
             builder.add_screen(screen)

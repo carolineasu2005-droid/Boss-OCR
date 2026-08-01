@@ -9,7 +9,7 @@ from ocr_aggregation import CandidateDocumentAggregator, aggregation_screen_reco
 from ocr_candidate import CandidateOcrBuilder
 from ocr_normalization import NormalizationBox, normalize_ocr_text
 from ocr_records import (
-    AggregationStatus, CaptureType, ComparisonClass, EffectiveNewStatus, OcrScreenRecord,
+    AggregationStatus, CaptureStatus, CaptureType, ComparisonClass, EffectiveNewStatus, OcrScreenRecord,
     OcrSimilarityResult,
     ReferenceResolutionStatus, ReferenceSource, SimilarityStatus,
 )
@@ -295,6 +295,84 @@ class EffectiveNewTests(unittest.TestCase):
         outcome = evaluate_effective_new(current, context)
         self.assertEqual(outcome.status, EffectiveNewStatus.POSSIBLE)
         self.assertEqual(outcome.decisions[0].reason_code, "source_uncertain")
+
+
+class OnlineR06IntegrationTests(unittest.TestCase):
+    def _normalization(self, screen_id, text):
+        item = OCRItem(text, 0.95, ((0, 0), (160, 0), (160, 20), (0, 20)))
+        result = normalize_ocr_text((NormalizationBox(
+            "{0}:box:0".format(screen_id), item.text, item.box, 0, item.confidence,
+        ),))
+        return item, result
+
+    def test_disabled_short_circuits_before_context_construction(self):
+        with patch("ocr_candidate.CandidateSimilarityEvaluator") as evaluator:
+            builder = CandidateOcrBuilder(
+                "run", 1, candidate_record_id="disabled", similarity_mode="disabled",
+            )
+            record = builder.build_screen_record(
+                (), capture_type=CaptureType.FORMAL_SCREEN, is_formal_screen=True,
+                screen_index=1, screen_id="disabled-screen",
+            )
+            document = builder.finalize(
+                CaptureStatus.COMPLETED, end_reason="existing_flow_completed",
+            )
+        evaluator.assert_not_called()
+        self.assertIsNone(record.similarity_result)
+        self.assertIsNone(document.similarity_summary)
+
+    def test_record_mode_evaluates_once_after_r05_and_summarizes_saved_results(self):
+        builder = CandidateOcrBuilder(
+            "run", 1, candidate_record_id="record", aggregation_mode="record",
+            similarity_mode="record", created_at="2026-08-01T12:00:00+08:00",
+        )
+        original_evaluate = CandidateSimilarityEvaluator.evaluate
+        with patch.object(
+            CandidateSimilarityEvaluator,
+            "evaluate",
+            side_effect=lambda *args, **kwargs: original_evaluate(
+                builder._similarity_evaluator, *args, **kwargs
+            ),
+        ) as evaluate:
+            first_item, first_norm = self._normalization("r06-1", "历史 C++ 内容")
+            first = builder.build_screen_record(
+                (first_item,), capture_type=CaptureType.FORMAL_SCREEN,
+                is_formal_screen=True, screen_index=1, screen_id="r06-1",
+                normalization=first_norm, ocr_min_confidence=0.85,
+            )
+            second_item, second_norm = self._normalization("r06-2", "历史 C++ 内容 新增")
+            second = builder.build_screen_record(
+                (second_item,), capture_type=CaptureType.FORMAL_SCREEN,
+                is_formal_screen=True, screen_index=2, screen_id="r06-2",
+                normalization=second_norm, ocr_min_confidence=0.85,
+            )
+        document = builder.finalize(
+            CaptureStatus.COMPLETED, end_reason="existing_flow_completed",
+        )
+        self.assertEqual(evaluate.call_count, 2)
+        self.assertEqual(first.similarity_result.similarity_status, SimilarityStatus.NO_REFERENCE)
+        self.assertEqual(second.similarity_result.reference_screen_id, "r06-1")
+        self.assertEqual(document.similarity_summary.screen_count, 2)
+        self.assertEqual(document.screens, (first, second))
+
+    def test_evaluator_exception_is_single_pass_fail_open_and_keeps_r05_projection(self):
+        item, normalization = self._normalization("r06-failed", "R06 异常仍保留 R05")
+        builder = CandidateOcrBuilder(
+            "run", 1, candidate_record_id="failed", aggregation_mode="record",
+            similarity_mode="record",
+        )
+        with patch.object(
+            CandidateSimilarityEvaluator, "evaluate", side_effect=RuntimeError("synthetic"),
+        ) as evaluate:
+            record = builder.build_screen_record(
+                (item,), capture_type=CaptureType.FORMAL_SCREEN,
+                is_formal_screen=True, screen_index=1, screen_id="r06-failed",
+                normalization=normalization, ocr_min_confidence=0.85,
+            )
+        self.assertEqual(evaluate.call_count, 1)
+        self.assertEqual(record.aggregation_status, AggregationStatus.COMPLETED)
+        self.assertEqual(record.similarity_result.similarity_status, SimilarityStatus.FAILED)
+        self.assertEqual(record.similarity_result.warning_codes, ("evaluation_failed",))
 
 
 if __name__ == "__main__":
