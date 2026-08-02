@@ -9,7 +9,7 @@ import platform as platform_module
 import re
 import sys
 import threading
-from typing import Any, Dict, Mapping, Optional, Protocol, Tuple
+from typing import Any, Dict, Mapping, Optional, Protocol, Set, Tuple
 from uuid import uuid4
 
 from ocr_normalization import (
@@ -69,7 +69,12 @@ class OcrRecordStore(Protocol):
     def save_screen(self, record: OcrScreenRecord) -> bool:
         ...
 
-    def save_candidate(self, document: CandidateOcrDocument) -> bool:
+    def save_candidate(
+        self,
+        document: CandidateOcrDocument,
+        *,
+        owner_candidate_record_id: Optional[str] = None,
+    ) -> bool:
         ...
 
     def save_error(
@@ -132,6 +137,13 @@ class JsonlOcrRecordStore:
         # A digest gives field-for-field JSONL equivalence without retaining
         # candidate OCR body in memory after the append operation.
         self._saved_screen_digests: Dict[Tuple[str, str, str], str] = {}
+        # This is Store-owned lifetime state, established only after a screen
+        # line has been written successfully.  It deliberately does not use
+        # the later candidate document's embedded screens to discover owner
+        # keys: those fields have not yet passed strict validation.
+        self._candidate_screen_digest_keys: Dict[
+            Tuple[str, str], Set[Tuple[str, str, str]]
+        ] = {}
 
         current = datetime.now().astimezone() if started_at is None else started_at
         started_at_text = timezone_iso(current)
@@ -428,6 +440,9 @@ class JsonlOcrRecordStore:
                     self._saved_screen_digests[key] = hashlib.sha256(
                         json_dumps(record).encode("utf-8")
                     ).hexdigest()
+                    self._candidate_screen_digest_keys.setdefault(
+                        key[:2], set()
+                    ).add(key)
         return saved
 
     @staticmethod
@@ -444,35 +459,63 @@ class JsonlOcrRecordStore:
             record.screen_id,
         )
 
-    def _candidate_screen_digest_keys(
+    def _candidate_owner_key(
         self,
         document: CandidateOcrDocument,
-    ) -> Tuple[Tuple[str, str, str], ...]:
-        """Select only cache entries explicitly owned by this store candidate."""
+        owner_candidate_record_id: Optional[str],
+    ) -> Optional[Tuple[str, str]]:
+        """Resolve terminal cleanup ownership without trusting embedded screens.
 
+        The production call path supplies the Builder's candidate identity.
+        The document identity remains a compatibility fallback only when every
+        embedded screen agrees with it.  An identity disagreement can therefore
+        never make an embedded screen select another candidate's cache.
+        """
+
+        if owner_candidate_record_id is not None:
+            if not isinstance(owner_candidate_record_id, str) or not owner_candidate_record_id:
+                return None
+            return (self.run_id, owner_candidate_record_id)
         if (
-            not isinstance(document, CandidateOcrDocument)
-            or document.run_id != self.run_id
+            isinstance(document, CandidateOcrDocument)
+            and document.run_id == self.run_id
+            and all(
+                isinstance(screen, OcrScreenRecord)
+                and screen.run_id == document.run_id
+                and screen.candidate_record_id == document.candidate_record_id
+                for screen in document.screens
+            )
         ):
-            return ()
-        keys = []
-        for screen in document.screens:
-            key = self._screen_digest_key(screen)
-            if key is not None and key[:2] == (
-                self.run_id,
-                document.candidate_record_id,
-            ):
-                keys.append(key)
-        return tuple(keys)
+            return (self.run_id, document.candidate_record_id)
+        return None
 
     def _release_candidate_screen_digests(
         self,
-        keys: Tuple[Tuple[str, str, str], ...],
+        owner_key: Optional[Tuple[str, str]],
     ) -> None:
-        """Idempotently release just this candidate's verified cache entries."""
+        """Idempotently release Store-owned keys for one terminal candidate."""
 
-        for key in set(keys):
+        if owner_key is None:
+            return
+        for key in self._candidate_screen_digest_keys.pop(owner_key, set()):
             self._saved_screen_digests.pop(key, None)
+
+    @staticmethod
+    def _validate_explicit_candidate_owner(
+        document: CandidateOcrDocument,
+        owner_candidate_record_id: Optional[str],
+    ) -> None:
+        """Bind a trusted terminal owner to the document before persistence."""
+
+        if owner_candidate_record_id is None:
+            return
+        if (
+            not isinstance(document, CandidateOcrDocument)
+            or owner_candidate_record_id != document.candidate_record_id
+        ):
+            raise ScreenManifestIdentityMismatchError(
+                "trusted owner and candidate document identities do not match"
+            )
 
     def _validate_screen_identity(self, record: OcrScreenRecord) -> None:
         if not isinstance(record, OcrScreenRecord):
@@ -547,7 +590,31 @@ class JsonlOcrRecordStore:
                 "screen similarity identity does not match run manifest"
             )
 
-    def save_candidate(self, document: CandidateOcrDocument) -> bool:
+    @staticmethod
+    def _validate_candidate_embedded_screen_identities(
+        document: CandidateOcrDocument,
+    ) -> None:
+        """Require each persisted candidate member to carry document identity."""
+
+        if not isinstance(document, CandidateOcrDocument):
+            return
+        for screen in document.screens:
+            if not isinstance(screen, OcrScreenRecord):
+                continue
+            if (
+                screen.run_id != document.run_id
+                or screen.candidate_record_id != document.candidate_record_id
+            ):
+                raise ScreenManifestIdentityMismatchError(
+                    "candidate and embedded screen identities do not match"
+                )
+
+    def save_candidate(
+        self,
+        document: CandidateOcrDocument,
+        *,
+        owner_candidate_record_id: Optional[str] = None,
+    ) -> bool:
         context = {
             "candidate_record_id": getattr(
                 document, "candidate_record_id", None
@@ -555,8 +622,14 @@ class JsonlOcrRecordStore:
             "record_type": getattr(document, "record_type", None),
         }
         with self._lock:
-            candidate_screen_keys = self._candidate_screen_digest_keys(document)
+            owner_key = self._candidate_owner_key(
+                document, owner_candidate_record_id,
+            )
             try:
+                self._validate_explicit_candidate_owner(
+                    document, owner_candidate_record_id,
+                )
+                self._validate_candidate_embedded_screen_identities(document)
                 for screen in document.screens:
                     self._validate_screen_identity(screen)
                 if document.run_id != self.run_id:
@@ -621,7 +694,7 @@ class JsonlOcrRecordStore:
                     self.manifest.candidate_record_count += 1
                 return saved
             finally:
-                self._release_candidate_screen_digests(candidate_screen_keys)
+                self._release_candidate_screen_digests(owner_key)
 
     def save_error(
         self,
@@ -670,6 +743,7 @@ class JsonlOcrRecordStore:
                 # Closing is the terminal Store boundary, including runs with
                 # screens that never reached a candidate document.
                 self._saved_screen_digests.clear()
+                self._candidate_screen_digest_keys.clear()
                 self._enabled = False
             return True
 

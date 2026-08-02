@@ -27,6 +27,7 @@ class FakeStore:
         self.screens = []
         self.candidates = []
         self.candidate_attempts = []
+        self.candidate_owner_attempts = []
         self.errors = []
         self.error_attempts = 0
         self.closed_status = None
@@ -35,8 +36,9 @@ class FakeStore:
         self.screens.append(record)
         return not self.fail_screens
 
-    def save_candidate(self, document):
+    def save_candidate(self, document, *, owner_candidate_record_id=None):
         self.candidate_attempts.append(document)
+        self.candidate_owner_attempts.append(owner_candidate_record_id)
         if self.candidate_save_error is not None:
             raise self.candidate_save_error
         if not self.enabled or not self.candidate_save_result:
@@ -795,6 +797,10 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
         self.assertTrue(old_builder.finalized)
         self.assertEqual(document.capture_status, CaptureStatus.ABORTED)
         self.assertEqual(len(store.candidate_attempts), 1)
+        self.assertEqual(
+            store.candidate_owner_attempts,
+            [document.candidate_record_id],
+        )
         self.assertEqual(store.candidates, [])
         self.assertIsNone(simple_brush.current_candidate_builder)
         self.assertEqual(simple_brush.recorded_observation_ids, {})

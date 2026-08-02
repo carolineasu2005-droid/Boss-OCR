@@ -1009,12 +1009,40 @@ class SimpleBrushOCRTests(unittest.TestCase):
 
         self.assertEqual(summary.call_count, 1)
         self.assertIsNotNone(document)
-        store.save_candidate.assert_called_once_with(document)
+        store.save_candidate.assert_called_once_with(
+            document,
+            owner_candidate_record_id="summary-fail-open-candidate",
+        )
         self.assertTrue(builder.finalized)
         self.assertEqual(builder.retained_screen_count, 0)
         self.assertIsNone(simple_brush.current_candidate_builder)
         for action in patched:
             action.assert_not_called()
+
+    def test_finalize_passes_owner_matching_normal_document_identity(self):
+        store = Mock(enabled=True, run_id="normal-owner-run")
+        builder = CandidateOcrBuilder(
+            store.run_id, 1, candidate_record_id="normal-owner-candidate",
+        )
+        builder.build_screen_record(
+            (OCRItem("synthetic", 0.95, None),),
+            capture_type=CaptureType.FORMAL_SCREEN,
+            is_formal_screen=True,
+            screen_index=1,
+            screen_id="normal-owner-screen",
+        )
+        simple_brush.ocr_record_store = store
+        simple_brush.current_candidate_builder = builder
+
+        document = simple_brush.finalize_current_candidate_recording(
+            CaptureStatus.COMPLETED, "existing_flow_completed",
+        )
+
+        self.assertIsNotNone(document)
+        store.save_candidate.assert_called_once_with(
+            document,
+            owner_candidate_record_id=document.candidate_record_id,
+        )
 
     def run_load_gate_candidate(
         self,

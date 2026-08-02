@@ -6,6 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import ocr_store
 from ocr_candidate import CandidateOcrBuilder
 from ocr_normalization import NormalizationBox, normalize_ocr_text
 from ocr_records import (
@@ -235,9 +236,9 @@ class JsonlOcrRecordStoreTests(unittest.TestCase):
 
             self.assertFalse(store.save_candidate(document))
             self.assertEqual(store._saved_screen_digests, {})
-            keys = store._candidate_screen_digest_keys(document)
-            store._release_candidate_screen_digests(keys)
-            store._release_candidate_screen_digests(keys)
+            owner_key = (store.run_id, document.candidate_record_id)
+            store._release_candidate_screen_digests(owner_key)
+            store._release_candidate_screen_digests(owner_key)
             self.assertEqual(store._saved_screen_digests, {})
             self.assertTrue(store.close())
 
@@ -252,8 +253,310 @@ class JsonlOcrRecordStoreTests(unittest.TestCase):
 
             self.assertTrue(store.close())
             self.assertEqual(store._saved_screen_digests, {})
+            self.assertEqual(store._candidate_screen_digest_keys, {})
             self.assertTrue(store.close())
             self.assertEqual(store._saved_screen_digests, {})
+            self.assertEqual(store._candidate_screen_digest_keys, {})
+
+    def test_r06_audit_001_identity_matrix_releases_trusted_owner_only(self):
+        """R06-AUDIT-001: forged documents cannot retain or steal owner keys."""
+
+        variants = (
+            "document_run",
+            "document_candidate",
+            "embedded_run",
+            "embedded_candidate",
+            "embedded_screen_id",
+            "mixed",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary, aggregation_mode="record", similarity_mode="record",
+                consecutive_failure_limit=20,
+            )
+            document_b, screens_b = self.make_r06_record_candidate("candidate-b")
+            document_c, screens_c = self.make_r06_record_candidate("candidate-c")
+            for screen in screens_b + screens_c:
+                self.assertTrue(store.save_screen(screen))
+            expected_other = {
+                store._screen_digest_key(screens_b[0]),
+                store._screen_digest_key(screens_c[0]),
+            }
+
+            for variant in variants:
+                candidate_id = "candidate-a-{0}".format(variant)
+                document_a, screens_a = self.make_r06_record_candidate(candidate_id)
+                self.assertTrue(store.save_screen(screens_a[0]))
+                original_screen_bytes = store.screens_path.read_bytes()
+                if variant == "document_run":
+                    forged = replace(document_a, run_id="other-run")
+                elif variant == "document_candidate":
+                    forged = replace(document_a, candidate_record_id="candidate-b")
+                elif variant == "embedded_run":
+                    forged = replace(document_a, screens=(replace(
+                        document_a.screens[0], run_id="other-run"),))
+                elif variant == "embedded_candidate":
+                    forged = replace(document_a, screens=(replace(
+                        document_a.screens[0], candidate_record_id="candidate-b"),))
+                elif variant == "embedded_screen_id":
+                    # A post-validation persistence corruption can alter this
+                    # identity without rebuilding the R04-derived segment IDs.
+                    forged_screen = replace(document_a.screens[0])
+                    object.__setattr__(
+                        forged_screen, "screen_id", "candidate-b-screen-1",
+                    )
+                    forged = replace(document_a)
+                    object.__setattr__(forged, "screens", (forged_screen,))
+                else:
+                    forged = replace(document_a)
+                    object.__setattr__(forged, "screens", (
+                        document_a.screens[0], screens_b[0],
+                    ))
+
+                self.assertFalse(store.save_candidate(
+                    forged, owner_candidate_record_id=candidate_id,
+                ))
+                self.assertEqual(store.screens_path.read_bytes(), original_screen_bytes)
+                self.assertEqual(store.candidates_path.read_bytes(), b"")
+                self.assertEqual(set(store._saved_screen_digests), expected_other)
+                self.assertEqual(
+                    set(store._candidate_screen_digest_keys),
+                    {("run-test", "candidate-b"), ("run-test", "candidate-c")},
+                )
+
+            self.assertTrue(store.save_candidate(document_b))
+            self.assertEqual(
+                set(store._saved_screen_digests),
+                {store._screen_digest_key(screens_c[0])},
+            )
+            self.assertTrue(store.save_candidate(document_c))
+            self.assertEqual(store._saved_screen_digests, {})
+            self.assertEqual(store._candidate_screen_digest_keys, {})
+            store.close()
+
+    def test_r06_audit_002_rejects_document_owned_by_another_trusted_owner(self):
+        """R06-AUDIT-002: an explicit owner binds the candidate write."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary, aggregation_mode="record", similarity_mode="record",
+                consecutive_failure_limit=20,
+            )
+            document_a, screens_a = self.make_r06_record_candidate("candidate-a")
+            document_b, screens_b = self.make_r06_record_candidate("candidate-b")
+            _, screens_c = self.make_r06_record_candidate("candidate-c")
+            for screen in screens_a + screens_b + screens_c:
+                self.assertTrue(store.save_screen(screen))
+            original_screens = store.screens_path.read_bytes()
+
+            with patch.object(
+                store, "_append_line", wraps=store._append_line,
+            ) as append, patch(
+                "ocr_store.json_dumps", wraps=ocr_store.json_dumps,
+            ) as serialize, patch.object(
+                store,
+                "_release_candidate_screen_digests",
+                wraps=store._release_candidate_screen_digests,
+            ) as release:
+                self.assertFalse(store.save_candidate(
+                    document_b, owner_candidate_record_id="candidate-a",
+                ))
+
+            candidate_appends = [
+                call for call in append.call_args_list
+                if call.args[0] == store.candidates_path
+            ]
+            candidate_serializations = [
+                call for call in serialize.call_args_list
+                if isinstance(call.args[0], CandidateOcrDocument)
+            ]
+            self.assertEqual(candidate_appends, [])
+            self.assertEqual(candidate_serializations, [])
+            release.assert_called_once_with(("run-test", "candidate-a"))
+            self.assertEqual(store.candidates_path.read_bytes(), b"")
+            self.assertEqual(store.screens_path.read_bytes(), original_screens)
+            self.assertEqual(
+                set(store._saved_screen_digests),
+                {
+                    store._screen_digest_key(screens_b[0]),
+                    store._screen_digest_key(screens_c[0]),
+                },
+            )
+            self.assertEqual(
+                set(store._candidate_screen_digest_keys),
+                {("run-test", "candidate-b"), ("run-test", "candidate-c")},
+            )
+            self.assertTrue(store.save_candidate(
+                document_b, owner_candidate_record_id="candidate-b",
+            ))
+            document_c, _ = self.make_r06_record_candidate("candidate-c")
+            self.assertTrue(store.save_candidate(
+                document_c, owner_candidate_record_id="candidate-c",
+            ))
+            self.assertEqual(store._saved_screen_digests, {})
+            self.assertEqual(store._candidate_screen_digest_keys, {})
+            self.assertTrue(store.close())
+
+    def test_r06_audit_002_reverse_owner_mismatch_releases_only_owner(self):
+        """R06-AUDIT-002: owner B cannot write candidate A either."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary, aggregation_mode="record", similarity_mode="record",
+            )
+            document_a, screens_a = self.make_r06_record_candidate("candidate-a")
+            _, screens_b = self.make_r06_record_candidate("candidate-b")
+            for screen in screens_a + screens_b:
+                self.assertTrue(store.save_screen(screen))
+
+            self.assertFalse(store.save_candidate(
+                document_a, owner_candidate_record_id="candidate-b",
+            ))
+            self.assertEqual(
+                set(store._saved_screen_digests),
+                {store._screen_digest_key(screens_a[0])},
+            )
+            self.assertEqual(
+                set(store._candidate_screen_digest_keys),
+                {("run-test", "candidate-a")},
+            )
+            self.assertTrue(store.save_candidate(
+                document_a, owner_candidate_record_id="candidate-a",
+            ))
+            self.assertEqual(store._saved_screen_digests, {})
+            self.assertEqual(store._candidate_screen_digest_keys, {})
+            self.assertTrue(store.close())
+
+    def test_r06_audit_002_thousand_owner_document_mismatches_are_isolated(self):
+        """R06-AUDIT-002: rejecting A/B cannot retain or delete B state."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch("ocr_store.logger"):
+                store = self.make_store(
+                    temporary, aggregation_mode="record", similarity_mode="record",
+                    consecutive_failure_limit=1001,
+                )
+                for index in range(1000):
+                    owner_id = "owner-{0}".format(index)
+                    document_id = "document-{0}".format(index)
+                    _, owner_screens = self.make_r06_record_candidate(owner_id)
+                    document, document_screens = self.make_r06_record_candidate(
+                        document_id,
+                    )
+                    self.assertTrue(store.save_screen(owner_screens[0]))
+                    self.assertTrue(store.save_screen(document_screens[0]))
+                    self.assertFalse(store.save_candidate(
+                        document, owner_candidate_record_id=owner_id,
+                    ))
+                    self.assertNotIn(
+                        ("run-test", owner_id),
+                        store._candidate_screen_digest_keys,
+                    )
+                    self.assertIn(
+                        ("run-test", document_id),
+                        store._candidate_screen_digest_keys,
+                    )
+                    self.assertTrue(store.save_candidate(
+                        document, owner_candidate_record_id=document_id,
+                    ))
+                self.assertTrue(store.enabled)
+                self.assertEqual(store._saved_screen_digests, {})
+                self.assertEqual(store._candidate_screen_digest_keys, {})
+                self.assertEqual(len(store.candidates_path.read_bytes().splitlines()), 1000)
+                self.assertTrue(store.close())
+                self.assertEqual(store._saved_screen_digests, {})
+                self.assertEqual(store._candidate_screen_digest_keys, {})
+
+    def test_r06_audit_001_thousand_terminal_paths_release_all_store_state(self):
+        """R06-AUDIT-001: 1,000 terminal paths retain neither cache nor owner."""
+
+        def assert_released(store):
+            self.assertEqual(store._saved_screen_digests, {})
+            self.assertEqual(store._candidate_screen_digest_keys, {})
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch("ocr_store.logger"):
+                success = self.make_store(
+                    Path(temporary) / "success",
+                    aggregation_mode="record", similarity_mode="record",
+                    consecutive_failure_limit=1001,
+                )
+                for index in range(1000):
+                    candidate_id = "success-{0}".format(index)
+                    document, screens = self.make_r06_record_candidate(candidate_id)
+                    self.assertTrue(success.save_screen(screens[0]))
+                    self.assertTrue(success.save_candidate(
+                        document, owner_candidate_record_id=candidate_id,
+                    ))
+                    assert_released(success)
+                self.assertTrue(success.close())
+                assert_released(success)
+
+                digest = self.make_store(
+                    Path(temporary) / "digest",
+                    aggregation_mode="record", similarity_mode="record",
+                    consecutive_failure_limit=1001,
+                )
+                for index in range(1000):
+                    candidate_id = "digest-{0}".format(index)
+                    document, screens = self.make_r06_record_candidate(candidate_id)
+                    self.assertTrue(digest.save_screen(screens[0]))
+                    forged = replace(document, screens=(replace(
+                        document.screens[0],
+                        captured_at="2026-08-02T10:00:00+08:00",
+                    ),))
+                    self.assertFalse(digest.save_candidate(
+                        forged, owner_candidate_record_id=candidate_id,
+                    ))
+                    assert_released(digest)
+                self.assertTrue(digest.enabled)
+                self.assertTrue(digest.close())
+
+                identity = self.make_store(
+                    Path(temporary) / "identity",
+                    aggregation_mode="record", similarity_mode="record",
+                    consecutive_failure_limit=1001,
+                )
+                for index in range(1000):
+                    candidate_id = "identity-{0}".format(index)
+                    document, screens = self.make_r06_record_candidate(candidate_id)
+                    self.assertTrue(identity.save_screen(screens[0]))
+                    forged = replace(document, screens=(replace(
+                        document.screens[0], candidate_record_id="forged",
+                    ),))
+                    self.assertFalse(identity.save_candidate(
+                        forged, owner_candidate_record_id=candidate_id,
+                    ))
+                    assert_released(identity)
+                self.assertTrue(identity.enabled)
+                self.assertTrue(identity.close())
+
+                append = self.make_store(
+                    Path(temporary) / "append",
+                    aggregation_mode="record", similarity_mode="record",
+                    consecutive_failure_limit=1001,
+                )
+                original_append = append._append_line
+
+                def fail_candidate_append(path, value):
+                    if path == append.candidates_path:
+                        raise PermissionError("synthetic append failure")
+                    return original_append(path, value)
+
+                with patch.object(
+                    append, "_append_line", side_effect=fail_candidate_append,
+                ):
+                    for index in range(1000):
+                        candidate_id = "append-{0}".format(index)
+                        document, screens = self.make_r06_record_candidate(candidate_id)
+                        self.assertTrue(append.save_screen(screens[0]))
+                        self.assertFalse(append.save_candidate(
+                            document, owner_candidate_record_id=candidate_id,
+                        ))
+                        assert_released(append)
+                self.assertTrue(append.enabled)
+                self.assertEqual(append.candidates_path.read_bytes(), b"")
+                self.assertTrue(append.close())
 
     def test_creates_unique_run_directory_and_fixed_file_names(self):
         with tempfile.TemporaryDirectory() as temporary:

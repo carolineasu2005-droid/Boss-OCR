@@ -847,7 +847,10 @@ def finalize_current_candidate_recording(
             abort_reason=abort_reason,
         )
         if ocr_record_store is not None:
-            ocr_record_store.save_candidate(document)
+            ocr_record_store.save_candidate(
+                document,
+                owner_candidate_record_id=builder.candidate_record_id,
+            )
         return document
     except Exception as exc:
         if ocr_record_store is not None:
