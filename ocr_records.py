@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import math
 import re
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Type, TypeVar
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Type, TypeVar
 
 
 LEGACY_STORAGE_SCHEMA_VERSION = "1.0.0"
@@ -1800,7 +1800,25 @@ def recompute_similarity_summary(
     results = tuple(screen.similarity_result for screen in screens)
     if any(result is None for result in results):
         raise ValueError("cannot summarize missing similarity results")
-    typed_results = tuple(result for result in results if result is not None)
+    return summarize_similarity_results(
+        tuple(result for result in results if result is not None)
+    )
+
+
+def summarize_similarity_results(
+    results: Sequence[OcrSimilarityResult],
+) -> R06CandidateSummary:
+    """Count already-validated R06 results into their candidate summary.
+
+    This is intentionally a narrow, screen-result-only primitive.  It keeps
+    the candidate schema validation and the Builder's summary fail-open path
+    on one accounting contract without revisiting OCR, R03/R04/R05, or R06
+    screen evaluation.
+    """
+
+    typed_results = tuple(results)
+    if any(not isinstance(result, OcrSimilarityResult) for result in typed_results):
+        raise TypeError("similarity summary result is invalid")
     identities = {
         (item.similarity_version, item.similarity_config_version, item.similarity_config_digest)
         for item in typed_results

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime
+import logging
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 from uuid import uuid4
 
@@ -28,6 +29,7 @@ from ocr_records import (
     validate_timezone_iso,
     recompute_normalization_summary,
     recompute_similarity_summary,
+    summarize_similarity_results,
 )
 from ocr_aggregation import (
     AGGREGATION_CONFIG_VERSION,
@@ -56,6 +58,9 @@ from ocr_similarity import (
     failed_similarity_result,
 )
 from ocr_text import OCRItem
+
+
+logger = logging.getLogger(__name__)
 
 
 class CandidateBuilderFinalizedError(RuntimeError):
@@ -347,6 +352,37 @@ class CandidateOcrBuilder:
             self._similarity_evaluator.clear()
         self._similarity_evaluator = None
         self._finalized = True
+
+    def _finalize_similarity_summary(
+        self,
+        screens: Tuple[OcrScreenRecord, ...],
+    ):
+        """Summarize saved R06 results without letting summary failure stop I/O.
+
+        The normal schema-level summary remains the primary path.  Its narrow
+        count-only fallback consumes the same completed screen results, so it
+        cannot re-run R05 or R06, change a screen, or alter screen order.
+        """
+
+        if self._similarity_evaluator is None:
+            return (
+                recompute_similarity_summary(screens)
+                if screens and all(screen.similarity_result is not None for screen in screens)
+                else None
+            )
+        if not screens:
+            return empty_similarity_summary(self.similarity_config)
+        try:
+            return recompute_similarity_summary(screens)
+        except Exception:
+            # Keep this message fixed and content-free: exception text and OCR
+            # evidence must not escape through the page-flow logging path.
+            logger.warning(
+                "event=r06_candidate_summary_failed warning_code=evaluation_failed"
+            )
+            return summarize_similarity_results(
+                tuple(screen.similarity_result for screen in screens)
+            )
 
     @staticmethod
     def _attempt_key(
@@ -650,70 +686,53 @@ class CandidateOcrBuilder:
         """Create one document, then drop builder references to screen details."""
 
         self._require_active()
-        capture_status = (
-            capture_status
-            if isinstance(capture_status, CaptureStatus)
-            else CaptureStatus(capture_status)
-        )
-        screens = tuple(self._screens)
-        formal_indexes = {
-            screen.screen_index
-            for screen in screens
-            if screen.is_formal_screen and screen.screen_index is not None
-        }
-        scroll_attempt_count = sum(
-            1
-            for screen in screens
-            if (
-                screen.is_formal_screen
-                and screen.screen_index is not None
-                and screen.screen_index > 1
+        try:
+            capture_status = (
+                capture_status
+                if isinstance(capture_status, CaptureStatus)
+                else CaptureStatus(capture_status)
             )
-            or screen.capture_type == CaptureType.SCROLL_RETRY
-        )
-        summary = CaptureSummary(
-            actual_screen_count=len(formal_indexes),
-            ocr_attempt_count=len(screens),
-            scroll_attempt_count=scroll_attempt_count,
-            scroll_retry_count=sum(
-                screen.capture_type == CaptureType.SCROLL_RETRY
+            screens = tuple(self._screens)
+            formal_indexes = {
+                screen.screen_index
                 for screen in screens
-            ),
-            end_screen_index=max(formal_indexes) if formal_indexes else None,
-            capture_status=capture_status,
-            end_reason=end_reason,
-            abort_reason=abort_reason,
-        )
-        document_metadata = dict(self.metadata)
-        if metadata:
-            document_metadata.update(metadata)
-        normalization_versions = {
-            screen.normalization_version
-            for screen in screens
-            if screen.normalization_status
-            in (NormalizationStatus.COMPLETED, NormalizationStatus.FAILED)
-        }
-        if len(normalization_versions) > 1:
-            raise ValueError("mixed candidate normalization versions are unsupported")
-        if self._aggregator is None:
-            aggregation_fields = {
-                "document_version": R05_DOCUMENT_VERSION,
-                "document_text": None,
-                "document_segments": (),
-                "document_build_status": DocumentBuildStatus.NOT_ATTEMPTED,
-                "aggregation_config_version": None,
-                "aggregation_config_digest": None,
-                "aggregation_warning_codes": (),
-                "aggregation_duplicate_risk": None,
-                "aggregation_summary": None,
-                "aggregation_version": None,
+                if screen.is_formal_screen and screen.screen_index is not None
             }
-        else:
-            aggregation = self._aggregator.finalize(capture_status)
-            if aggregation.document_build_status == DocumentBuildStatus.NOT_ATTEMPTED:
-                # A record-mode candidate can legitimately contain only
-                # non-formal observations.  It did not perform aggregation,
-                # so it must retain the exact schema not-attempted projection.
+            scroll_attempt_count = sum(
+                1
+                for screen in screens
+                if (
+                    screen.is_formal_screen
+                    and screen.screen_index is not None
+                    and screen.screen_index > 1
+                )
+                or screen.capture_type == CaptureType.SCROLL_RETRY
+            )
+            summary = CaptureSummary(
+                actual_screen_count=len(formal_indexes),
+                ocr_attempt_count=len(screens),
+                scroll_attempt_count=scroll_attempt_count,
+                scroll_retry_count=sum(
+                    screen.capture_type == CaptureType.SCROLL_RETRY
+                    for screen in screens
+                ),
+                end_screen_index=max(formal_indexes) if formal_indexes else None,
+                capture_status=capture_status,
+                end_reason=end_reason,
+                abort_reason=abort_reason,
+            )
+            document_metadata = dict(self.metadata)
+            if metadata:
+                document_metadata.update(metadata)
+            normalization_versions = {
+                screen.normalization_version
+                for screen in screens
+                if screen.normalization_status
+                in (NormalizationStatus.COMPLETED, NormalizationStatus.FAILED)
+            }
+            if len(normalization_versions) > 1:
+                raise ValueError("mixed candidate normalization versions are unsupported")
+            if self._aggregator is None:
                 aggregation_fields = {
                     "document_version": R05_DOCUMENT_VERSION,
                     "document_text": None,
@@ -727,31 +746,37 @@ class CandidateOcrBuilder:
                     "aggregation_version": None,
                 }
             else:
-                aggregation_fields = {
-                    "document_version": R05_DOCUMENT_VERSION,
-                    "document_text": aggregation.document_text,
-                    "document_segments": aggregation.document_segments,
-                    "document_build_status": aggregation.document_build_status,
-                    "aggregation_config_version": AGGREGATION_CONFIG_VERSION,
-                    "aggregation_config_digest": aggregation_config_digest(self.aggregation_config),
-                    "aggregation_warning_codes": aggregation.aggregation_warning_codes,
-                    "aggregation_duplicate_risk": aggregation.aggregation_duplicate_risk,
-                    "aggregation_summary": None,
-                    "aggregation_version": AGGREGATION_VERSION,
-                }
-        if self._similarity_evaluator is None:
-            similarity_summary = (
-                recompute_similarity_summary(screens)
-                if screens and all(screen.similarity_result is not None for screen in screens)
-                else None
-            )
-        else:
-            similarity_summary = (
-                recompute_similarity_summary(screens)
-                if screens
-                else empty_similarity_summary(self.similarity_config)
-            )
-        try:
+                aggregation = self._aggregator.finalize(capture_status)
+                if aggregation.document_build_status == DocumentBuildStatus.NOT_ATTEMPTED:
+                    # A record-mode candidate can legitimately contain only
+                    # non-formal observations.  It did not perform aggregation,
+                    # so it must retain the exact schema not-attempted projection.
+                    aggregation_fields = {
+                        "document_version": R05_DOCUMENT_VERSION,
+                        "document_text": None,
+                        "document_segments": (),
+                        "document_build_status": DocumentBuildStatus.NOT_ATTEMPTED,
+                        "aggregation_config_version": None,
+                        "aggregation_config_digest": None,
+                        "aggregation_warning_codes": (),
+                        "aggregation_duplicate_risk": None,
+                        "aggregation_summary": None,
+                        "aggregation_version": None,
+                    }
+                else:
+                    aggregation_fields = {
+                        "document_version": R05_DOCUMENT_VERSION,
+                        "document_text": aggregation.document_text,
+                        "document_segments": aggregation.document_segments,
+                        "document_build_status": aggregation.document_build_status,
+                        "aggregation_config_version": AGGREGATION_CONFIG_VERSION,
+                        "aggregation_config_digest": aggregation_config_digest(self.aggregation_config),
+                        "aggregation_warning_codes": aggregation.aggregation_warning_codes,
+                        "aggregation_duplicate_risk": aggregation.aggregation_duplicate_risk,
+                        "aggregation_summary": None,
+                        "aggregation_version": AGGREGATION_VERSION,
+                    }
+            similarity_summary = self._finalize_similarity_summary(screens)
             document = CandidateOcrDocument(
                 run_id=self.run_id,
                 candidate_record_id=self.candidate_record_id,
@@ -780,8 +805,6 @@ class CandidateOcrBuilder:
                 similarity_summary=similarity_summary,
                 **aggregation_fields,
             )
-        except Exception:
+            return document
+        finally:
             self._release_candidate_context()
-            raise
-        self._release_candidate_context()
-        return document

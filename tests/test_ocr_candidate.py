@@ -463,6 +463,26 @@ class CandidateOcrBuilderTests(unittest.TestCase):
 
         self.assertIsNone(reference())
 
+    def test_finalize_releases_candidate_context_when_document_construction_fails(self):
+        builder = CandidateOcrBuilder(
+            "run-test", 1, candidate_record_id="finalize-construction-failure",
+            aggregation_mode="record", similarity_mode="record",
+        )
+        self.add_screen(builder, 1)
+
+        with (
+            patch("ocr_candidate.CandidateOcrDocument", side_effect=RuntimeError("synthetic")),
+            self.assertRaisesRegex(RuntimeError, "synthetic"),
+        ):
+            builder.finalize(
+                CaptureStatus.COMPLETED, end_reason="existing_flow_completed",
+            )
+
+        self.assertTrue(builder.finalized)
+        self.assertEqual(builder.retained_screen_count, 0)
+        self.assertIsNone(builder._aggregator)
+        self.assertIsNone(builder._similarity_evaluator)
+
     def test_invalid_naive_timestamps_and_post_finalize_add_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "timezone"):
             CandidateOcrBuilder(

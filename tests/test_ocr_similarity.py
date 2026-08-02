@@ -2,6 +2,8 @@ import os
 import subprocess
 import sys
 import unittest
+import gc
+import weakref
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -12,6 +14,7 @@ from ocr_records import (
     AggregationStatus, CaptureStatus, CaptureType, ComparisonClass, EffectiveNewStatus, OcrScreenRecord,
     OcrSimilarityResult,
     ReferenceResolutionStatus, ReferenceSource, SimilarityStatus,
+    recompute_similarity_summary,
 )
 from ocr_similarity import (
     DEFAULT_OCR_SIMILARITY_CONFIG, OcrSimilarityConfig, canonical_similarity_config,
@@ -373,6 +376,56 @@ class OnlineR06IntegrationTests(unittest.TestCase):
         self.assertEqual(record.aggregation_status, AggregationStatus.COMPLETED)
         self.assertEqual(record.similarity_result.similarity_status, SimilarityStatus.FAILED)
         self.assertEqual(record.similarity_result.warning_codes, ("evaluation_failed",))
+
+    def test_summary_exception_fails_open_without_mutating_saved_screens_or_context(self):
+        item, normalization = self._normalization("r06-summary", "R06 summary fallback C++")
+        builder = CandidateOcrBuilder(
+            "run", 1, candidate_record_id="summary-fallback", aggregation_mode="record",
+            similarity_mode="record",
+        )
+        record = builder.build_screen_record(
+            (item,), capture_type=CaptureType.FORMAL_SCREEN,
+            is_formal_screen=True, screen_index=1, screen_id="r06-summary",
+            normalization=normalization, ocr_min_confidence=0.85,
+        )
+        expected_screen = record
+        evaluator = builder._similarity_evaluator
+        aggregator = builder._aggregator
+        screen_reference = weakref.ref(record)
+        evaluator_reference = weakref.ref(evaluator)
+        aggregator_reference = weakref.ref(aggregator)
+
+        with (
+            self.assertLogs("ocr_candidate", level="WARNING") as logs,
+            patch("ocr_candidate.recompute_similarity_summary", side_effect=RuntimeError("injected-summary")) as summary,
+        ):
+            document = builder.finalize(
+                CaptureStatus.COMPLETED, end_reason="existing_flow_completed",
+            )
+
+        self.assertEqual(summary.call_count, 1)
+        self.assertEqual(logs.output, [
+            "WARNING:ocr_candidate:event=r06_candidate_summary_failed warning_code=evaluation_failed",
+        ])
+        self.assertTrue(builder.finalized)
+        self.assertEqual(builder.retained_screen_count, 0)
+        self.assertIsNone(builder._aggregator)
+        self.assertIsNone(builder._similarity_evaluator)
+        self.assertEqual(document.screens, (expected_screen,))
+        self.assertEqual(document.screens[0].similarity_result, record.similarity_result)
+        self.assertEqual(document.similarity_summary, recompute_similarity_summary(document.screens))
+
+        del summary
+        del document
+        del record
+        del expected_screen
+        del evaluator
+        del aggregator
+        gc.collect()
+
+        self.assertIsNone(screen_reference())
+        self.assertIsNone(evaluator_reference())
+        self.assertIsNone(aggregator_reference())
 
 
 if __name__ == "__main__":
