@@ -1,199 +1,150 @@
 # R06 OCR Page Similarity / Effective-New — Change 7 Independent Final Acceptance
 
 Date: 2026-08-02
-Scope: independent acceptance rerun after Store Screen-Digest Lifecycle
-Corrective. This is not a corrective implementation session.
+Scope: independent synthetic acceptance rerun after the consolidated Store
+ownership corrective. This is not a corrective implementation session.
 
 ## 1. Decision
 
 **R06 automated final acceptance: BLOCKED.**
 
-The rerun found a new production Store lifecycle defect during the explicitly
-required run/candidate/embedded-screen identity-mismatch audit. Per the Change
-7 stop rule, no production code was changed and the remainder of the execution
-matrix was not run after this finding. This report supersedes the prior blocked
-report only as the current acceptance record; it does not turn any prior status
-into PASS.
+The rerun found one new stable production Store ownership defect,
+`R06-AUDIT-002`. Per the Change 7 rule, no production code was changed. The
+remaining safe matrices were nevertheless run in fresh synthetic processes and
+`TemporaryDirectory` instances. Their passing results do not override this
+blocker.
 
 ## 2. Git baseline and scope gate
 
-| Item | Value |
+| Item | Result |
 | --- | --- |
-| Branch | `main...origin/main [ahead 9]` |
-| HEAD | `4325b1f4c128c66db60b736362ec3aff7868d4fb` |
-| Current commit | `4325b1f fix(ocr): release screen digests on store failure` |
+| Branch / HEAD | `main...origin/main [ahead 10]` / `3d14276d042693eef9d011cb1e77d9dde8830289` |
 | R05 implementation | `f02209c` |
-| R05 waiver | `c5ac8dc`, Git tracked |
+| R05 waiver | `c5ac8dc`, Git-tracked |
 | R06 Changes 2--5 | `0e0deca` |
 | R06 Change 6 | `ce33f34` |
-| Summary-finalize corrective | `406f315` / `a9674d8` |
-| Previous blocked Change 7 baseline | `95b1ffd` |
+| Summary fail-open corrective | `a9674d8` |
+| Digest lifecycle corrective | `4325b1f` |
+| Ownership corrective commit | **none: the corrective is staged but not committed** |
 
-`git diff --stat` and `git diff --check` were clean at the start. No tracked
-worktree modification existed. Existing untracked `README.md`,
-`docs/project-review.zip`, and `venv-packages-before-reinstall.txt` were left
-untouched. The acceptance itself changed only this report; no production code,
-schema, configuration, threshold, dependency, workflow, or test was edited.
+The worktree contains staged changes to `ocr_store.py`, `simple_brush.py`,
+three tests, and two corrective reports, plus the pre-existing untracked
+`README.md`, `docs/project-review.zip`, and
+`venv-packages-before-reinstall.txt`. This violates the required clean,
+auditable Change 7 baseline and is an independent acceptance gate blocker.
+`git diff --check` is clean only for the unstaged diff; both
+`git diff --cached --check` and `git diff HEAD --check` report four trailing
+whitespace findings in the two staged corrective reports. No user file was
+cleaned, staged, committed, pushed, tagged, or otherwise changed by this
+acceptance except this report.
 
-## 3. R05 prerequisite and activation status
+## 3. R05 prerequisite and production status
 
 | Item | Status |
 | --- | --- |
-| R05 formal final Acceptance | **BLOCKED**; historical strict tail was `8x64_unique_pure p95 = 22.0040 ms`, gate 20 ms. |
-| R05 prerequisite | **Satisfied through maintainer waiver**. |
-| R06 automated acceptance | **BLOCKED**. |
-| R05/R06 production defaults | `disabled`. |
-| Production activation | **NOT APPROVED**. |
-| R07 | **Not released**. |
+| R05 formal final Acceptance | **BLOCKED** (historical strict tail: `22.0040 ms > 20 ms`) |
+| R05 prerequisite | **Satisfied through maintainer waiver** |
+| R06 automated Acceptance | **BLOCKED** |
+| R05 / R06 defaults | `disabled` / `disabled` |
+| R07 | Not released |
+| Real-page record activation | **NOT APPROVED** |
 
-This report does not state that R05 formal Acceptance passed, that a real page
-was verified, or that record mode is enabled.
+The waiver does not make R05 formal Acceptance PASS.
 
-## 4. Blocking Store identity-mismatch reproduction
+## 4. Production defect
 
-The Store corrective changed cache keys to
-`(run_id, candidate_record_id, screen_id)` and released keys inferred from
-the candidate document's embedded screens. That succeeds for normal,
-digest-mismatch, and append-failure paths, but it leaves an ownership hole when
-the document is for this Store's candidate and its embedded screen carries a
-different candidate identity.
+### R06-AUDIT-002 — trusted owner is not bound to the candidate being written
 
-Synthetic `TemporaryDirectory` reproduction:
+Severity: **P1**. Location: `JsonlOcrRecordStore.save_candidate()`.
 
-1. Construct a valid record-mode candidate A and save A's screen.
-2. Preserve document run ID and candidate ID as A, but replace only the
-   embedded screen's `candidate_record_id` with B.
-3. Call `save_candidate()`.
+The new Store-owned index correctly stops an unverified embedded screen from
+selecting cleanup ownership. However, when the caller supplies the trusted
+Builder owner, the Store does not require that owner to equal the document's
+`candidate_record_id`. A self-consistent document B with B's saved screen is
+therefore accepted while the declared terminal owner is A.
 
-Observed result:
+Minimal synthetic reproduction, in a fresh `TemporaryDirectory`:
+
+1. Build and save one valid record-mode screen for A and one for B.
+2. Call `save_candidate(document_B, owner_candidate_record_id="candidate-a")`.
+3. Observe `True`, one B candidate JSONL line, A released, and B's digest and
+   ownership-index entry retained.
+
+Observed terminal state:
 
 ```text
-screen_saved=True
-candidate_saved=False
-digests_after_identity_failure=1
-retained_keys=(('run-test', 'candidate-a', 'candidate-a-screen-1'),)
-candidate_lines=0
+save_B_as_owner_A=True
+digest keys=[('run-test', 'candidate-b', 'candidate-b-screen-1')]
+ownership keys=[('run-test', 'candidate-b')]
+candidate_lines=1
 ```
 
-The candidate correctly fails strict JSONL identity/digest validation and does
-not write a candidate line. It also does not delete B's cache. However,
-`_candidate_screen_digest_keys()` returns no A key because it derives the
-cleanup keys from the forged embedded screen; the already cached A key is left
-in `_saved_screen_digests`. Repeating this boundary failure for distinct
-candidates can grow the mapping without bound.
+Required contract: reject this mismatched terminal call, write no candidate
+line, release only trusted owner A, preserve B, and allow B to be finalized
+later. The current behavior can write a candidate under the wrong trusted
+terminal context and leaves B lifetime state until a later B finalize or
+`close()`. It is not a real-page issue and does not expose OCR body text, but
+it breaks the Store ownership boundary and can create cross-candidate retained
+state.
 
-This violates the required behavior for mismatched `run_id`,
-`candidate_record_id`, or embedded-screen identity: do not delete another
-candidate's cache **and** do not create unbounded retained entries. It is a
-production defect in `JsonlOcrRecordStore.save_candidate()` lifecycle cleanup.
+Common root cause: incomplete binding between the new Store-owned cleanup
+owner and the candidate document being persisted. It is related to, but not a
+repeat of, the repaired `R06-AUDIT-001` inference flaw.
 
-## 5. Required independent Corrective
+Required corrective: narrowly bind a supplied owner to the document identity
+before candidate validation/write, add the A-owner/B-document self-consistent
+matrix and continuation assertions, then commit it separately. Do not relax
+identity/digest validation, globally clear state, or enable record mode.
 
-Open a new narrow Corrective. It must preserve strict digest/JSONL validation,
-the existing `False` result, and no candidate write, while releasing only
-unambiguously Store-owned keys for the terminal candidate invocation. It must
-test document/run/candidate/embedded-screen identity disagreement in addition
-to normal success, digest validation failure, append failure, 100 repeated
-failures, A/B isolation, one/eight screens, out-of-order screens, missing and
-duplicate IDs, and idempotent `close()`.
+## 5. Completed PASS evidence (non-blocking matrices)
 
-The corrective must prove that a forged A document cannot remove B's key and
-that A's own cached keys cannot accumulate. It must not solve the issue with a
-global cache clear, relaxed JSONL comparison, changed persistence format, or
-production-record activation.
-
-## 6. Design and schema audit status
-
-Before the blocker was found, source inspection reconfirmed the following
-implementation boundaries: R03 persisted exact hashes are read rather than
-recomputed; R06 uses the existing R04 comparison text and R05 projections;
-`similarity_result` is the nested screen authority with top-level compatibility
-projection; candidate summary is recomputed from screen results; and the R06
-default is `disabled`. Static field-use search found R06 fields in evaluator,
-Builder, Store, Replay, Sidecar, and record projection paths, not in scrolling,
-stopping, candidate switching, favorite/forward, or rule-match decisions.
-
-Schema 1.0--1.3, additive-field, invalid-enum/warning, null/false/zero,
-Unicode, identity, nested/top-level, and manifest/recoverability coverage is
-present in the committed record/replay tests. This current acceptance does not
-mark those suites passed because the mandatory full run was stopped by section
-4.
-
-## 7. Reference, similarity, accounting, and classification status
-
-Source inspection confirms the frozen implementation uses formal previous-index
-or explicit references rather than container or JSONL ordering; character
-multiset Dice for n=(2,3,4) with 0.20/0.30/0.50 renormalized available weights;
-and 64-bit SHA-256-first-eight-byte big-endian SimHash with short-text fallback.
-The text-length guard precedes n-gram and SimHash construction. R05 partition
-counts remain the accounting authority; ratios share the count denominator;
-uncertain remains conservative; and R06 v1 does not output split/merge
-artifacts. The frozen effective-new, short-text, UI-evidence, comparison-class,
-and cross-layer-conflict contracts remain unchanged.
-
-Their synthetic golden, reference, accounting, effective-new, UI, and class
-matrices were not rerun to completion in this acceptance after the Store
-blocker, so they contribute no PASS decision here.
-
-## 8. Builder, Store, Replay, Sidecar, and fail-open status
-
-The committed summary-finalize Corrective (`a9674d8`) remains in the baseline.
-Its outer finalize release boundary, one-call primary summary path, fixed
-content-free warning, count-only fallback, and candidate-A-to-B continuation
-are documented and have not been modified. The new Store blocker is separate:
-it occurs after a Store screen save and does not alter R03/R04/R05 or screen
-R06 values.
-
-Existing tests cover single evaluator entry through `CandidateOcrBuilder`, R05
-before R06, Store non-recomputation, screen/candidate JSONL equivalence,
-online/Replay equality, strict/tolerant Replay, and Sidecar source immutability.
-Reference, n-gram, SimHash, accounting, effective-new, summary, Store, Replay,
-and Sidecar fail-open injection coverage likewise exists in the committed test
-suite. Full re-execution and the required per-field Replay/Sidecar evidence are
-**NOT COMPLETED in this acceptance** because section 4 requires a stop.
-
-## 9. Page behavior, determinism, and release status
-
-Existing synthetic spy/mock tests cover disabled, record, evaluator-error, and
-Store-error behavior without changing OCR, screenshots, load checks/retries,
-scrolling, waits, candidate switches, focus, refresh, rules, favorite/forward,
-next candidate, ESC, runtime, or stop behavior. No real page was run here.
-The new retained digest is not a page-control-flow change, but it is a bounded
-context/release failure and therefore blocks R06 nevertheless. The required
-full determinism, context/reference-release, and Store lifecycle re-run is
-**NOT COMPLETED** pending the Corrective.
-
-## 10. Performance and test status
-
-No benchmark fixture or threshold was changed. The mandated ten-module
-unittest run, discovery run, R04/R05/R06 benchmarks, compileall, and `pip
-check` were deliberately **NOT RUN after the blocker**. Running them after an
-identified production lifecycle defect would not permit an Acceptance PASS and
-would violate the required immediate-stop handling. Consequently no new R05
-performance status is inferred; R05 formal Acceptance remains BLOCKED and its
-waiver remains the limited automated prerequisite.
-
-## 11. Privacy and platform status
-
-Only a synthetic temporary reproduction was run. No real BOSS page was opened
-and no candidate data was used or read. Metadata-only start inventory was:
-
-| Location | Metadata |
+| Area | Evidence / result |
 | --- | --- |
-| `logs/simple_brush.log` | 7,372,745 bytes; mtime `2026-08-01T15:15:54.4076423+08:00`; SHA-256 `1BE253B07B246AA1B9F3F207F5C22876FA8116A13DA13959221ECCC2AC62AF96` |
-| `data/ocr_runs` | empty file inventory |
+| Schema, reference, n-gram, SimHash, accounting, effective-new, UI/class | Existing synthetic matrices rerun in the 690-test discovery suite: PASS |
+| Builder/finalize and prior summary fail-open | Candidate A exception then B continuation, summary fallback, and context release tests: PASS |
+| Store lifecycle already covered | 4 x 1000 success/digest/identity/append terminal-path test: PASS for its covered matrix; `close()` idempotent |
+| Replay and Sidecar | Schema 1.0--1.3, strict/tolerant replay, source immutability, exclusive sidecar and deterministic-order tests: PASS |
+| Page isolation | Synthetic spy/mock disabled/record/error paths: PASS; static search found no R06 field used for scrolling, stop, switching, rule, favorite, forward, refresh, next, or ESC control |
+| Production call sites | Only production caller is `simple_brush.py`; it passes `builder.candidate_record_id`. Store fallback requires document/embedded-screen agreement. The missing owner/document binding remains the blocker above. |
+| Defaults | `R05_AGGREGATION_MODE` and `R06_SIMILARITY_MODE` are `disabled`: PASS |
+| Compile / dependency | `compileall -q` and `pip check`: PASS |
 
-No log or data body was read. The end metadata-only check exactly matched the
-start inventory above; no privacy/data-file mutation was observed.
+## 6. Performance and determinism
 
-- Windows real BOSS page: **NOT RUN**.
-- Real candidate data: **NOT USED**.
-- macOS GUI/browser/package: **NOT RUN**.
+- Full discovery: **690 tests, OK**.
+- R04 benchmark: all eight scenarios deterministic; 500-box maximum p95
+  17.9548 ms and peak 999.02 KiB.
+- R05 benchmark: `required_performance_gates_pass=true`; frozen
+  `8x64_unique_pure` p95 16.5298 ms (limit 20 ms), record projection p95
+  23.2128 ms (limit 30 ms).
+- R06 benchmark: `required_performance_gates_pass=true`; 20k p95 values
+  8.0542 / 12.4037 / 7.3442 ms (all <= 15 ms), 8-adjacent p95 15.5767 ms
+  (<= 100 ms), maximum peak 592.38 KiB (< 16 MiB).
+- Combined synthetic 8-screen R05+R06 builder p95 7.8013 ms; replay p95
+  5.0407 ms; sidecar p95 18.8326 ms. The frozen TID defines no additional
+  combined hard gate.
 
-## 12. Remaining risk and disposition
+No determinism, linearity, or memory-release failure other than
+`R06-AUDIT-002` was found in the completed synthetic checks.
 
-The explicit identity-mismatch retention defect leaves R06 automated final
-acceptance **BLOCKED**, R07 not released, and real-page production recording
-**NOT APPROVED**. After a separately committed Corrective, rerun the entire
-Change 7 matrix from a fresh Git and metadata baseline; do not reuse this
-report's partial evidence as a PASS substitute.
+## 7. BLOCKED and NOT RUN
+
+| Status | Item / reason |
+| --- | --- |
+| BLOCKED | R06 final automated Acceptance: `R06-AUDIT-002` P1 and dirty/uncommitted corrective baseline |
+| BLOCKED | Store trusted-owner matrix: self-consistent B document under trusted A owner is accepted |
+| NOT RUN | Windows real BOSS page: prohibited; no activation authorization |
+| NOT RUN | Real candidate data: prohibited; synthetic fixtures only |
+| NOT RUN | macOS GUI/browser/package validation: outside this Windows synthetic acceptance |
+
+No other required synthetic matrix was skipped merely because the defect was
+found. No real log or run-data body was read; all direct reproducers used
+temporary directories.
+
+## 8. Disposition
+
+R06 cannot proceed to R07 and real-page production recording is **NOT
+APPROVED**. First complete a separate, committed corrective for
+`R06-AUDIT-002`, clean the corrective-report whitespace and worktree baseline,
+then rerun Change 7 from a new independent baseline. This report must not be
+used as a PASS substitute.
