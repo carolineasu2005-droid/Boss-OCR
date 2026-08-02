@@ -210,6 +210,35 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
         self.assertIsNone(second)
         self.assertEqual(len(store.screens), 1)
 
+    def test_detector_callback_returns_store_bool_without_scan_control(self):
+        store = FakeStore()
+        self.start_builder(store)
+
+        result = simple_brush.record_detection_observation(
+            self.observation(),
+            CaptureType.FORMAL_SCREEN,
+            True,
+            1,
+        )
+
+        self.assertTrue(result.saved)
+        self.assertIs(result.record, store.screens[0])
+        self.assertIsNone(result.position_decision)
+
+        failing_store = FakeStore(fail_screens=True)
+        simple_brush.current_candidate_builder = None
+        simple_brush.recorded_observation_ids = {}
+        simple_brush.ocr_record_store = failing_store
+        self.start_builder(failing_store)
+        failed = simple_brush.record_detection_observation(
+            self.observation("保存失败"),
+            CaptureType.FORMAL_SCREEN,
+            True,
+            1,
+        )
+        self.assertFalse(failed.saved)
+        self.assertEqual(len(failing_store.screens), 1)
+
     def test_normalizer_failure_keeps_raw_screen_and_does_not_add_page_calls(self):
         store = FakeStore()
         self.start_builder(store)

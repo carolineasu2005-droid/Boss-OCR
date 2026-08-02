@@ -14,6 +14,11 @@ from ocr_normalization import (
     NORMALIZATION_FAILED,
 )
 from ocr_detector import (
+    DYNAMIC_END_DEFAULT_MODE,
+    DYNAMIC_END_MODES,
+    DetectionResult,
+    DynamicEndConfig,
+    DynamicEndState,
     FINGERPRINT_HASH_PATTERN,
     FINGERPRINT_VERSION,
     RULE_COMPARISON_LEGACY_ONLY,
@@ -51,6 +56,29 @@ from ocr_text import (
 
 def single_rule(keyword):
     return parse_keyword_rules(f'"{keyword}"')
+
+
+class DynamicEndFoundationTests(unittest.TestCase):
+    def test_modes_default_state_boundaries_and_invalid_values(self):
+        self.assertEqual(DYNAMIC_END_DEFAULT_MODE, "shadow")
+        self.assertEqual(DYNAMIC_END_MODES, ("off", "shadow", "safe", "full"))
+        for mode in DYNAMIC_END_MODES:
+            self.assertEqual(DynamicEndConfig(mode=mode).mode, mode)
+            self.assertEqual(DynamicEndState(mode=mode).mode, mode)
+        with self.assertRaisesRegex(ValueError, "mode"):
+            DynamicEndState(mode="invalid")
+        with self.assertRaisesRegex(ValueError, "bound"):
+            DynamicEndState(scan_slot_count=9)
+        with self.assertRaisesRegex(ValueError, "bound"):
+            DynamicEndState(normal_scroll_count=8)
+
+    def test_detection_result_keeps_legacy_completion_separate(self):
+        result = DetectionResult(success=True, confirmed_match=True)
+
+        self.assertTrue(result.confirmed_match)
+        self.assertIsNone(result.dynamic_end_reason)
+        self.assertIsNone(result.abort_reason)
+        self.assertIsNone(result.interrupt_reason)
 
 
 def render_parameterized_log(call):

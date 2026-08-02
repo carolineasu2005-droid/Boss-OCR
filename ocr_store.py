@@ -111,6 +111,9 @@ class JsonlOcrRecordStore:
         similarity_mode: str = "disabled",
         similarity_config: Optional[OcrSimilarityConfig] = None,
         rule_evaluation_mode: str = RULE_EVALUATION_MODE_LEGACY_SHADOW,
+        dynamic_end_version: Optional[str] = None,
+        dynamic_end_mode: Optional[str] = None,
+        dynamic_end_config: Optional[Mapping[str, Any]] = None,
         fsync: bool = False,
         run_id: Optional[str] = None,
         started_at: Optional[datetime] = None,
@@ -126,6 +129,12 @@ class JsonlOcrRecordStore:
             raise ValueError("similarity_mode must be disabled or record")
         if similarity_config is not None and not isinstance(similarity_config, OcrSimilarityConfig):
             raise TypeError("similarity_config must be an OcrSimilarityConfig")
+        if dynamic_end_mode is not None and dynamic_end_mode not in (
+            "off", "shadow", "safe", "full",
+        ):
+            raise ValueError("dynamic_end_mode must be off, shadow, safe, or full")
+        if dynamic_end_config is not None and not isinstance(dynamic_end_config, Mapping):
+            raise TypeError("dynamic_end_config must be a mapping")
 
         self._lock = threading.RLock()
         self._fsync = bool(fsync)
@@ -249,6 +258,12 @@ class JsonlOcrRecordStore:
             business_short_terms_digest=(
                 active_similarity_config.business_short_terms_digest()
                 if similarity_mode == "record" else None
+            ),
+            dynamic_end_version=dynamic_end_version,
+            dynamic_end_mode=dynamic_end_mode,
+            dynamic_end_config=(
+                dict(dynamic_end_config)
+                if dynamic_end_config is not None else None
             ),
             data_files={
                 "manifest": RUN_MANIFEST_NAME,

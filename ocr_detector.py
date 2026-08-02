@@ -28,6 +28,78 @@ from ocr_text import KeywordRule, OCRItem, matching_keyword_rule, searchable_tex
 logger = logging.getLogger(__name__)
 
 
+DYNAMIC_END_VERSION = "r07-v1"
+DYNAMIC_END_DEFAULT_MODE = "shadow"
+DYNAMIC_END_MODES = ("off", "shadow", "safe", "full")
+
+
+@dataclass(frozen=True)
+class DynamicEndConfig:
+    """Minimal R07 configuration; it does not change legacy scan control."""
+
+    mode: str = DYNAMIC_END_DEFAULT_MODE
+    no_new_text_threshold: int = 2
+    dynamic_end_version: str = DYNAMIC_END_VERSION
+
+    def __post_init__(self) -> None:
+        if self.mode not in DYNAMIC_END_MODES:
+            raise ValueError("dynamic end mode is invalid")
+        if (
+            isinstance(self.no_new_text_threshold, bool)
+            or not isinstance(self.no_new_text_threshold, int)
+            or self.no_new_text_threshold < 1
+        ):
+            raise ValueError("no_new_text_threshold must be a positive integer")
+
+    def manifest_config(self) -> dict:
+        return {"no_new_text_threshold": self.no_new_text_threshold}
+
+
+@dataclass
+class DynamicEndState:
+    """Bounded R07 scan facts only; no transition or effect logic lives here."""
+
+    mode: str = DYNAMIC_END_DEFAULT_MODE
+    scan_slot_count: int = 0
+    normal_scroll_count: int = 0
+    unique_position_count: int = 0
+    ocr_attempt_count: int = 0
+    scroll_retry_count: int = 0
+    focus_restore_count: int = 0
+    consecutive_no_new_count: int = 0
+    last_comparable_record_id: Optional[str] = None
+    last_comparable_exact_hash: Optional[str] = None
+    first_predicted_end_screen: Optional[int] = None
+    first_predicted_end_reason: Optional[str] = None
+    recovery_used: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode not in DYNAMIC_END_MODES:
+            raise ValueError("dynamic end mode is invalid")
+        limits = {
+            "scan_slot_count": (self.scan_slot_count, 8),
+            "normal_scroll_count": (self.normal_scroll_count, 7),
+            "unique_position_count": (self.unique_position_count, 8),
+            "ocr_attempt_count": (self.ocr_attempt_count, None),
+            "scroll_retry_count": (self.scroll_retry_count, 1),
+            "focus_restore_count": (self.focus_restore_count, 1),
+            "consecutive_no_new_count": (self.consecutive_no_new_count, None),
+        }
+        for name, (value, maximum) in limits.items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("{0} must be a non-negative integer".format(name))
+            if maximum is not None and value > maximum:
+                raise ValueError("{0} exceeds its R07 bound".format(name))
+        if self.first_predicted_end_screen is not None and (
+            isinstance(self.first_predicted_end_screen, bool)
+            or not isinstance(self.first_predicted_end_screen, int)
+            or self.first_predicted_end_screen < 1
+        ):
+            raise ValueError("first_predicted_end_screen must be a positive integer or null")
+        if not isinstance(self.recovery_used, bool):
+            raise ValueError("recovery_used must be a boolean")
+
+
 def accepted_ocr_items(
     items: Iterable[OCRItem],
     min_confidence: float,
@@ -476,6 +548,9 @@ class DetectionResult:
     scans_completed: int = 0
     observations: List[ScanObservation] = field(default_factory=list)
     error: Optional[str] = None
+    dynamic_end_reason: Optional[str] = None
+    abort_reason: Optional[str] = None
+    interrupt_reason: Optional[str] = None
 
 
 class MSSScreenCapture:
@@ -589,13 +664,13 @@ class OCRKeywordDetector:
         capture_type: str,
         is_formal_screen: bool,
         screen_index: Optional[int],
-    ) -> None:
-        """Notify optional stage-0 storage without affecting OCR behavior."""
+    ):
+        """Return optional callback evidence without affecting OCR behavior."""
 
         if self.observation_callback is None:
             return
         try:
-            self.observation_callback(
+            return self.observation_callback(
                 observation,
                 capture_type,
                 is_formal_screen,

@@ -1,8 +1,8 @@
 """OCR evidence records and JSON-compatible serialization helpers.
 
-The stage-0 evidence model remains authoritative.  R04 extends that same
-record with replayable derived text; later aggregation, similarity, and
-dynamic-end fields remain explicitly unimplemented.
+The stage-0 evidence model remains authoritative. R04--R06 project their
+existing derived evidence onto that same record; R07 adds only additive scan
+metadata and does not change their algorithms or control flow.
 """
 
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -19,13 +19,31 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Type, Ty
 LEGACY_STORAGE_SCHEMA_VERSION = "1.0.0"
 R04_STORAGE_SCHEMA_VERSION = "1.1.0"
 R05_STORAGE_SCHEMA_VERSION = "1.2.0"
-STORAGE_SCHEMA_VERSION = "1.3.0"
+R06_STORAGE_SCHEMA_VERSION = "1.3.0"
+R07_STORAGE_SCHEMA_VERSION = "1.4.0"
+STORAGE_SCHEMA_VERSION = R07_STORAGE_SCHEMA_VERSION
 DOCUMENT_VERSION = "stage0-v1"
 R05_DOCUMENT_VERSION = "r05-document-v1"
 SUPPORTED_STORAGE_SCHEMA_VERSIONS = (
     LEGACY_STORAGE_SCHEMA_VERSION,
     R04_STORAGE_SCHEMA_VERSION,
     R05_STORAGE_SCHEMA_VERSION,
+    R06_STORAGE_SCHEMA_VERSION,
+    STORAGE_SCHEMA_VERSION,
+)
+R04_AND_LATER_STORAGE_SCHEMA_VERSIONS = (
+    R04_STORAGE_SCHEMA_VERSION,
+    R05_STORAGE_SCHEMA_VERSION,
+    R06_STORAGE_SCHEMA_VERSION,
+    STORAGE_SCHEMA_VERSION,
+)
+R05_AND_LATER_STORAGE_SCHEMA_VERSIONS = (
+    R05_STORAGE_SCHEMA_VERSION,
+    R06_STORAGE_SCHEMA_VERSION,
+    STORAGE_SCHEMA_VERSION,
+)
+R06_AND_LATER_STORAGE_SCHEMA_VERSIONS = (
+    R06_STORAGE_SCHEMA_VERSION,
     STORAGE_SCHEMA_VERSION,
 )
 SUPPORTED_DOCUMENT_VERSIONS = (DOCUMENT_VERSION, R05_DOCUMENT_VERSION)
@@ -46,6 +64,8 @@ class CaptureType(str, Enum):
     SWITCH_CHECK = "switch_check"
     SCROLL_CONFIRMATION = "scroll_confirmation"
     SCROLL_RETRY = "scroll_retry"
+    RULE_CONFIRMATION = "rule_confirmation"
+    POSITION_CONFIRMATION = "position_confirmation"
     OTHER = "other"
 
 
@@ -1179,6 +1199,11 @@ class OcrScreenRecord(JsonRecordMixin):
     similarity_version: Optional[str] = None
     similarity_result: Optional[OcrSimilarityResult] = None
     dynamic_end_version: Optional[str] = None
+    position_status: Optional[str] = None
+    page_change_status: Optional[str] = None
+    reference_screen_id: Optional[str] = None
+    is_position_confirmation: Optional[bool] = None
+    prediction_reason: Optional[str] = None
 
     def __post_init__(self) -> None:
         validate_timezone_iso(self.captured_at)
@@ -1187,16 +1212,16 @@ class OcrScreenRecord(JsonRecordMixin):
             "storage_schema_version",
             SUPPORTED_STORAGE_SCHEMA_VERSIONS,
         )
-        if self.storage_schema_version in (
-            R04_STORAGE_SCHEMA_VERSION,
-            R05_STORAGE_SCHEMA_VERSION,
-            STORAGE_SCHEMA_VERSION,
-        ):
+        if self.storage_schema_version in R04_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             self._validate_r04_contract()
-        if self.storage_schema_version in (R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if self.storage_schema_version in R05_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             self._validate_r05_contract()
-        if self.storage_schema_version == STORAGE_SCHEMA_VERSION:
+        if self.storage_schema_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             self._validate_r06_contract()
+        if self.is_position_confirmation is not None and not isinstance(
+            self.is_position_confirmation, bool
+        ):
+            raise ValueError("is_position_confirmation must be a boolean or null")
 
     def _validate_r06_contract(self) -> None:
         projections = (
@@ -1516,7 +1541,7 @@ class OcrScreenRecord(JsonRecordMixin):
             SUPPORTED_STORAGE_SCHEMA_VERSIONS,
         )
         values = _known_values(cls, data)
-        if storage_version in (R04_STORAGE_SCHEMA_VERSION, R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if storage_version in R04_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             required_fields = (
                 "processing_status",
                 "normalization_status",
@@ -1531,7 +1556,7 @@ class OcrScreenRecord(JsonRecordMixin):
             )
             if any(field_name not in data for field_name in required_fields):
                 raise ValueError("R04 screen schema fields are incomplete")
-        if storage_version in (R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if storage_version in R05_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             required_aggregation_fields = (
                 "aggregation_status", "aggregation_version",
                 "aggregation_config_version", "aggregation_config_digest",
@@ -1580,7 +1605,7 @@ class OcrScreenRecord(JsonRecordMixin):
             values["line_mapping"] = ()
             values["duplicate_groups"] = ()
             values["normalization_warnings"] = ()
-        if storage_version not in (R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if storage_version not in R05_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             values.update({
                 "aggregation_status": AggregationStatus.NOT_ATTEMPTED,
                 "aggregation_version": None,
@@ -1669,7 +1694,7 @@ class OcrScreenRecord(JsonRecordMixin):
             values["aggregation_duplicate_risk"] = _enum_value(
                 AggregationDuplicateRisk, values["aggregation_duplicate_risk"]
             )
-        if storage_version == STORAGE_SCHEMA_VERSION:
+        if storage_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             if "similarity_result" not in data:
                 raise ValueError("R06 screen schema fields are incomplete")
             result = values.get("similarity_result")
@@ -1680,6 +1705,16 @@ class OcrScreenRecord(JsonRecordMixin):
             for field_name in (
                 "similarity_hash", "similarity_score", "overlap_ratio",
                 "new_text_ratio", "has_effective_new_text", "similarity_version",
+            ):
+                values[field_name] = None
+        if storage_version != STORAGE_SCHEMA_VERSION:
+            for field_name in (
+                "dynamic_end_version",
+                "position_status",
+                "page_change_status",
+                "reference_screen_id",
+                "is_position_confirmation",
+                "prediction_reason",
             ):
                 values[field_name] = None
         return cls(**values)
@@ -1894,6 +1929,21 @@ class CandidateOcrDocument(JsonRecordMixin):
     similarity_summary: Optional[R06CandidateSummary] = None
     versions: Dict[str, Optional[str]] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    dynamic_end_mode: Optional[str] = None
+    dynamic_end_reason: Optional[str] = None
+    abort_reason: Optional[str] = None
+    scan_slot_count: Optional[int] = None
+    normal_scroll_count: Optional[int] = None
+    unique_position_count: Optional[int] = None
+    ocr_attempt_count: Optional[int] = None
+    scroll_retry_count: Optional[int] = None
+    focus_restore_count: Optional[int] = None
+    first_predicted_end_screen: Optional[int] = None
+    first_predicted_end_reason: Optional[str] = None
+    prediction_would_miss_content: Optional[bool] = None
+    prediction_would_miss_rule_match: Optional[bool] = None
+    prediction_observation_complete: Optional[bool] = None
+    prediction_evidence_complete: Optional[bool] = None
 
     def __post_init__(self) -> None:
         validate_timezone_iso(self.created_at)
@@ -1923,11 +1973,7 @@ class CandidateOcrDocument(JsonRecordMixin):
             object.__setattr__(self, "normalization_summary", expected_summary)
         elif self.normalization_summary != expected_summary:
             raise ValueError("candidate normalization summary does not match screens")
-        if self.storage_schema_version in (
-            R04_STORAGE_SCHEMA_VERSION,
-            R05_STORAGE_SCHEMA_VERSION,
-            STORAGE_SCHEMA_VERSION,
-        ):
+        if self.storage_schema_version in R04_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             attempted_versions = {
                 screen.normalization_version
                 for screen in self.screens
@@ -1943,10 +1989,33 @@ class CandidateOcrDocument(JsonRecordMixin):
             )
             if self.versions.get("normalization") != expected_version:
                 raise ValueError("candidate normalization version index is invalid")
-        if self.storage_schema_version in (R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if self.storage_schema_version in R05_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             self._validate_r05_contract()
-        if self.storage_schema_version == STORAGE_SCHEMA_VERSION:
+        if self.storage_schema_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             self._validate_r06_contract()
+        if self.dynamic_end_mode is not None and self.dynamic_end_mode not in (
+            "off", "shadow", "safe", "full",
+        ):
+            raise ValueError("dynamic_end_mode is invalid")
+        for field_name in (
+            "scan_slot_count",
+            "normal_scroll_count",
+            "unique_position_count",
+            "ocr_attempt_count",
+            "scroll_retry_count",
+            "focus_restore_count",
+            "first_predicted_end_screen",
+        ):
+            _validate_non_negative_optional_count(field_name, getattr(self, field_name))
+        for field_name in (
+            "prediction_would_miss_content",
+            "prediction_would_miss_rule_match",
+            "prediction_observation_complete",
+            "prediction_evidence_complete",
+        ):
+            value = getattr(self, field_name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError("{0} must be a boolean or null".format(field_name))
 
     def _validate_r06_contract(self) -> None:
         if self.similarity_summary is None:
@@ -2081,7 +2150,7 @@ class CandidateOcrDocument(JsonRecordMixin):
         summary = values["capture_summary"]
         if not isinstance(summary, CaptureSummary):
             values["capture_summary"] = CaptureSummary.from_dict(summary)
-        if storage_version in (R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if storage_version in R05_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             required_aggregation_fields = (
                 "document_build_status", "aggregation_config_version",
                 "aggregation_config_digest", "aggregation_warning_codes",
@@ -2118,7 +2187,7 @@ class CandidateOcrDocument(JsonRecordMixin):
                 "aggregation_duplicate_risk": None,
                 "aggregation_summary": None,
             })
-        if storage_version == STORAGE_SCHEMA_VERSION:
+        if storage_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             if "similarity_summary" not in data:
                 raise ValueError("R06 candidate schema fields are incomplete")
             summary = values.get("similarity_summary")
@@ -2126,7 +2195,7 @@ class CandidateOcrDocument(JsonRecordMixin):
                 values["similarity_summary"] = R06CandidateSummary.from_dict(summary)
         else:
             values["similarity_summary"] = None
-        if storage_version in (R04_STORAGE_SCHEMA_VERSION, R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION) and "normalization_summary" not in data:
+        if storage_version in R04_AND_LATER_STORAGE_SCHEMA_VERSIONS and "normalization_summary" not in data:
             raise ValueError("candidate normalization summary is required")
         normalization_summary = values.get("normalization_summary")
         if normalization_summary is not None and not isinstance(
@@ -2137,6 +2206,25 @@ class CandidateOcrDocument(JsonRecordMixin):
             )
         values["versions"] = dict(values.get("versions") or {})
         values["metadata"] = dict(values.get("metadata") or {})
+        if storage_version != STORAGE_SCHEMA_VERSION:
+            for field_name in (
+                "dynamic_end_mode",
+                "dynamic_end_reason",
+                "abort_reason",
+                "scan_slot_count",
+                "normal_scroll_count",
+                "unique_position_count",
+                "ocr_attempt_count",
+                "scroll_retry_count",
+                "focus_restore_count",
+                "first_predicted_end_screen",
+                "first_predicted_end_reason",
+                "prediction_would_miss_content",
+                "prediction_would_miss_rule_match",
+                "prediction_observation_complete",
+                "prediction_evidence_complete",
+            ):
+                values[field_name] = None
         return cls(**values)
 
 
@@ -2174,6 +2262,8 @@ class RunManifest(JsonRecordMixin):
     business_short_terms_version: Optional[str] = None
     business_short_terms_digest: Optional[str] = None
     dynamic_end_version: Optional[str] = None
+    dynamic_end_mode: Optional[str] = None
+    dynamic_end_config: Optional[Dict[str, Any]] = None
     error_count: int = 0
     candidate_record_count: int = 0
     screen_record_count: int = 0
@@ -2187,11 +2277,7 @@ class RunManifest(JsonRecordMixin):
             "storage_schema_version",
             SUPPORTED_STORAGE_SCHEMA_VERSIONS,
         )
-        if self.storage_schema_version in (
-            R04_STORAGE_SCHEMA_VERSION,
-            R05_STORAGE_SCHEMA_VERSION,
-            STORAGE_SCHEMA_VERSION,
-        ):
+        if self.storage_schema_version in R04_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             from ocr_normalization import normalization_config_from_snapshot
 
             _validate_config_identity(
@@ -2227,7 +2313,7 @@ class RunManifest(JsonRecordMixin):
                 for key, value in expected_snapshot_values.items()
             ):
                 raise ValueError("run manifest normalization config identity mismatch")
-        if self.storage_schema_version in (R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if self.storage_schema_version in R05_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             if self.aggregation_mode not in ("disabled", "record"):
                 raise ValueError("run manifest aggregation mode is invalid")
             aggregation_identity = (
@@ -2259,7 +2345,7 @@ class RunManifest(JsonRecordMixin):
                     or config.aggregation_config_version != self.aggregation_config_version
                 ):
                     raise ValueError("run manifest aggregation config identity mismatch")
-        if self.storage_schema_version == STORAGE_SCHEMA_VERSION:
+        if self.storage_schema_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             similarity_identity = (
                 self.similarity_version, self.similarity_config_version,
                 self.similarity_config_digest, self.similarity_config,
@@ -2289,6 +2375,14 @@ class RunManifest(JsonRecordMixin):
                     raise ValueError("run manifest similarity config identity mismatch")
             else:
                 raise ValueError("run manifest similarity mode is invalid")
+        if self.dynamic_end_mode is not None and self.dynamic_end_mode not in (
+            "off", "shadow", "safe", "full",
+        ):
+            raise ValueError("run manifest dynamic end mode is invalid")
+        if self.dynamic_end_config is not None and not isinstance(
+            self.dynamic_end_config, dict
+        ):
+            raise ValueError("run manifest dynamic end config must be a mapping or null")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RunManifest":
@@ -2298,7 +2392,7 @@ class RunManifest(JsonRecordMixin):
             SUPPORTED_STORAGE_SCHEMA_VERSIONS,
         )
         values = _known_values(cls, data)
-        if storage_version in (R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if storage_version in R05_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             required_aggregation_fields = (
                 "aggregation_mode", "aggregation_version",
                 "aggregation_config_version", "aggregation_config_digest",
@@ -2321,7 +2415,7 @@ class RunManifest(JsonRecordMixin):
                 "rule_evaluation_mode",
             ):
                 values[field_name] = None
-        if storage_version not in (R05_STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION):
+        if storage_version not in R05_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             values.update({
                 "aggregation_mode": "disabled",
                 "aggregation_version": None,
@@ -2333,7 +2427,7 @@ class RunManifest(JsonRecordMixin):
             values["normalization_config"] = dict(values["normalization_config"])
         if values.get("aggregation_config") is not None:
             values["aggregation_config"] = dict(values["aggregation_config"])
-        if storage_version == STORAGE_SCHEMA_VERSION:
+        if storage_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             required_similarity_fields = (
                 "similarity_mode", "similarity_version", "similarity_config_version",
                 "similarity_config_digest", "similarity_config", "business_short_terms_version",
@@ -2350,4 +2444,10 @@ class RunManifest(JsonRecordMixin):
                 "similarity_config": None, "business_short_terms_version": None,
                 "business_short_terms_digest": None,
             })
+        if storage_version != STORAGE_SCHEMA_VERSION:
+            values["dynamic_end_version"] = None
+            values["dynamic_end_mode"] = None
+            values["dynamic_end_config"] = None
+        elif values.get("dynamic_end_config") is not None:
+            values["dynamic_end_config"] = dict(values["dynamic_end_config"])
         return cls(**values)

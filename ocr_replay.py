@@ -41,6 +41,7 @@ from ocr_records import (
     DOCUMENT_VERSION,
     LEGACY_STORAGE_SCHEMA_VERSION,
     R04_STORAGE_SCHEMA_VERSION,
+    R06_AND_LATER_STORAGE_SCHEMA_VERSIONS,
     NormalizationStatus,
     OcrScreenRecord,
     ReferenceResolution,
@@ -345,7 +346,7 @@ def _replay_issue(error_type: str) -> ReplayIssue:
 
 
 def _validate_manifest_config(manifest: RunManifest) -> OcrNormalizationConfig:
-    if manifest.storage_schema_version != STORAGE_SCHEMA_VERSION:
+    if manifest.storage_schema_version not in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
         raise _ReplayContractError("ManifestSchemaMismatchError")
     try:
         config = normalization_config_from_snapshot(
@@ -438,7 +439,7 @@ def replay_screen_normalization(
     try:
         if not isinstance(record, OcrScreenRecord):
             raise _ReplayContractError("InvalidScreenRecordError")
-        if record.storage_schema_version == STORAGE_SCHEMA_VERSION:
+        if record.storage_schema_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
             if legacy_min_confidence_override is not None:
                 raise _ReplayContractError("LegacyOverrideNotAllowedError")
             if manifest is not None:
@@ -742,8 +743,11 @@ def replay_candidate_similarity(
         if not isinstance(candidate, CandidateOcrDocument):
             raise _ReplayContractError("InvalidCandidateSimilarityInputError")
         storage_version = candidate.storage_schema_version
-        if storage_version == STORAGE_SCHEMA_VERSION:
-            if not isinstance(manifest, RunManifest) or manifest.storage_schema_version != STORAGE_SCHEMA_VERSION:
+        if storage_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
+            if (
+                not isinstance(manifest, RunManifest)
+                or manifest.storage_schema_version != storage_version
+            ):
                 raise _ReplayContractError("ManifestSchemaMismatchError")
             if manifest.run_id != candidate.run_id:
                 raise _ReplayContractError("ManifestRunMismatchError")
@@ -947,8 +951,8 @@ def replay_candidate_aggregation(
             raise _ReplayContractError("ManifestRunMismatchError")
         similarity_mode = "disabled"
         similarity_config = DEFAULT_OCR_SIMILARITY_CONFIG
-        if candidate.storage_schema_version == STORAGE_SCHEMA_VERSION:
-            if manifest.storage_schema_version != STORAGE_SCHEMA_VERSION:
+        if candidate.storage_schema_version in R06_AND_LATER_STORAGE_SCHEMA_VERSIONS:
+            if manifest.storage_schema_version != candidate.storage_schema_version:
                 raise _ReplayContractError("ManifestSchemaMismatchError")
             if manifest.aggregation_mode == "disabled":
                 if candidate.document_build_status != DocumentBuildStatus.NOT_ATTEMPTED:

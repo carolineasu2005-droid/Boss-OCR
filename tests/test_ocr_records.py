@@ -25,6 +25,7 @@ from ocr_records import (
     OcrTextSegment,
     ProcessingStatus,
     RecordVersionError,
+    R06_STORAGE_SCHEMA_VERSION,
     RunManifest,
     RunStatus,
     SimilarityStatus,
@@ -143,6 +144,36 @@ class OcrRecordModelTests(unittest.TestCase):
         self.assertEqual(restored.legacy_rule_index, 0)
         self.assertIsNone(restored.r04_rule_index)
 
+    def test_r07_screen_fields_round_trip_and_r06_reader_defaults_unknown(self):
+        screen = replace(
+            self.make_screen(),
+            dynamic_end_version="r07-v1",
+            position_status="same",
+            page_change_status="same",
+            reference_screen_id="screen-previous",
+            is_position_confirmation=True,
+            prediction_reason="possible_scroll_bottom",
+        )
+
+        restored = OcrScreenRecord.from_dict(json.loads(screen.to_json()))
+        self.assertEqual(restored, screen)
+
+        legacy_r06 = screen.to_dict()
+        legacy_r06["storage_schema_version"] = R06_STORAGE_SCHEMA_VERSION
+        for field_name in (
+            "dynamic_end_version",
+            "position_status",
+            "page_change_status",
+            "reference_screen_id",
+            "is_position_confirmation",
+            "prediction_reason",
+        ):
+            legacy_r06.pop(field_name, None)
+        restored_r06 = OcrScreenRecord.from_dict(legacy_r06)
+        self.assertIsNone(restored_r06.dynamic_end_version)
+        self.assertIsNone(restored_r06.position_status)
+        self.assertIsNone(restored_r06.is_position_confirmation)
+
     def test_raw_text_is_not_normalized_or_modified(self):
         raw_text = "  C++\tC#\n.NET  SLG+X 0-1 2D/3D  "
         box = OcrBox("box", raw_text, 0.9, None, 0, None)
@@ -190,6 +221,20 @@ class OcrRecordModelTests(unittest.TestCase):
                 "dynamic_end": None,
             },
             metadata={"source": "虚构测试"},
+            dynamic_end_mode="shadow",
+            dynamic_end_reason=None,
+            scan_slot_count=1,
+            normal_scroll_count=0,
+            unique_position_count=1,
+            ocr_attempt_count=2,
+            scroll_retry_count=0,
+            focus_restore_count=0,
+            first_predicted_end_screen=None,
+            first_predicted_end_reason=None,
+            prediction_would_miss_content=None,
+            prediction_would_miss_rule_match=None,
+            prediction_observation_complete=None,
+            prediction_evidence_complete=None,
         )
 
         restored = CandidateOcrDocument.from_dict(
@@ -204,6 +249,9 @@ class OcrRecordModelTests(unittest.TestCase):
         self.assertEqual(
             restored.storage_schema_version, STORAGE_SCHEMA_VERSION
         )
+        self.assertEqual(restored.dynamic_end_mode, "shadow")
+        self.assertIsNone(restored.dynamic_end_reason)
+        self.assertIsNone(restored.prediction_would_miss_content)
 
     def test_unknown_additive_fields_are_ignored_during_restore(self):
         data = self.make_screen().to_dict()
@@ -298,6 +346,9 @@ class OcrRecordModelTests(unittest.TestCase):
             effective_min_confidence=config.effective_min_confidence,
             normalization_config=snapshot,
             rule_evaluation_mode="legacy_shadow",
+            dynamic_end_version="r07-v1",
+            dynamic_end_mode="shadow",
+            dynamic_end_config={"no_new_text_threshold": 2},
             data_files={"screens": Path("screens.jsonl")},
         )
 
@@ -308,7 +359,11 @@ class OcrRecordModelTests(unittest.TestCase):
         self.assertEqual(restored.normalization_version, NORMALIZATION_VERSION)
         self.assertIsNone(restored.aggregation_version)
         self.assertIsNone(restored.similarity_version)
-        self.assertIsNone(restored.dynamic_end_version)
+        self.assertEqual(restored.dynamic_end_version, "r07-v1")
+        self.assertEqual(restored.dynamic_end_mode, "shadow")
+        self.assertEqual(
+            restored.dynamic_end_config, {"no_new_text_threshold": 2}
+        )
 
     def test_recursive_conversion_supports_datetime_path_tuple_and_optional(self):
         value = {
@@ -421,7 +476,7 @@ class OcrRecordModelTests(unittest.TestCase):
 
     def test_r06_disabled_round_trip_and_nested_projection_contract(self):
         screen = self.make_screen()
-        self.assertEqual(screen.storage_schema_version, "1.3.0")
+        self.assertEqual(screen.storage_schema_version, "1.4.0")
         self.assertIsNone(screen.similarity_result)
         restored = OcrScreenRecord.from_dict(screen.to_dict())
         self.assertEqual(restored, screen)

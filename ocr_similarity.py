@@ -20,12 +20,14 @@ from ocr_records import (
     NormalizationStatus,
     OcrSimilarityResult,
     OcrScreenRecord,
+    R06_STORAGE_SCHEMA_VERSION,
     R06CandidateSummary,
     ReferenceResolution,
     ReferenceResolutionStatus,
     ReferenceSource,
     SIMILARITY_WARNING_CODES,
     SimilarityStatus,
+    STORAGE_SCHEMA_VERSION,
 )
 from ocr_aggregation import aggregation_char_count
 from ocr_normalization import protect_comparison_tokens
@@ -35,6 +37,10 @@ SIMILARITY_VERSION = "r06-v1"
 SIMILARITY_CONFIG_VERSION = "r06-config-v1"
 BUSINESS_SHORT_TERMS_VERSION = "r06-business-short-v1"
 R06_SIMILARITY_MODE = "disabled"
+R06_COMPAT_SCHEMA_VERSIONS = (
+    R06_STORAGE_SCHEMA_VERSION,
+    STORAGE_SCHEMA_VERSION,
+)
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _SIMHASH_DOMAIN_PREFIX = b"r06-simhash-3gram-v1\0"
 
@@ -197,7 +203,7 @@ def resolve_reference(
         target_index = current.screen_index - 1
         target_id = formal_screen_id_by_index.get(target_index)
         targets = tuple(record for record in records if _is_formal(record) and record.screen_index == target_index)
-        source = ReferenceSource.FORMAL_PREVIOUS_INDEX if source_schema_version == "1.3.0" else ReferenceSource.RECONSTRUCTED_FORMAL_INDEX
+        source = ReferenceSource.FORMAL_PREVIOUS_INDEX if source_schema_version in R06_COMPAT_SCHEMA_VERSIONS else ReferenceSource.RECONSTRUCTED_FORMAL_INDEX
         if target_id is None or len(targets) != 1 or targets[0].screen_id != target_id:
             return _unavailable(source, "reference_missing" if not targets else "reference_conflict")
         target = targets[0]
@@ -206,7 +212,7 @@ def resolve_reference(
         if target.candidate_record_id != current.candidate_record_id:
             return _unavailable(source, "reference_candidate_mismatch")
         return ReferenceResolution(ReferenceResolutionStatus.RESOLVED, target.screen_id, target.screen_index, target.capture_type, source)
-    if source_schema_version != "1.3.0" and explicit_reference_screen_id is None:
+    if source_schema_version not in R06_COMPAT_SCHEMA_VERSIONS and explicit_reference_screen_id is None:
         return _unavailable(ReferenceSource.EXPLICIT_RECORD, "legacy_reference_unavailable")
     if not explicit_reference_screen_id:
         return _unavailable(ReferenceSource.EXPLICIT_RECORD, "reference_missing")
@@ -670,7 +676,7 @@ class CandidateSimilarityEvaluator:
         formal_screen_id_by_index: Mapping[int, str],
         *,
         explicit_reference_screen_id: Optional[str] = None,
-        source_schema_version: str = "1.3.0",
+        source_schema_version: str = STORAGE_SCHEMA_VERSION,
     ) -> OcrSimilarityResult:
         """Evaluate one final R05-projected screen exactly once.
 

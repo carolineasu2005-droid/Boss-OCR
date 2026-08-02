@@ -49,7 +49,10 @@ from calibration_profiles import (
 )
 from calibration_template import main as calibration_template_main
 from ocr_detector import (
+    DYNAMIC_END_DEFAULT_MODE,
+    DYNAMIC_END_VERSION,
     DetectionResult,
+    DynamicEndConfig,
     MSSScreenCapture,
     OCRKeywordDetector,
     RapidOCRBackend,
@@ -189,6 +192,7 @@ OCR_SETTLE_SECONDS = 0.6
 OCR_CONFIRMATION_SECONDS = 0.7
 OCR_PREVIEW_PATH = Path('logs/ocr_calibration_preview.png')
 R04_RULE_EVALUATION_MODE = "legacy_shadow"
+DYNAMIC_END_CONFIG = DynamicEndConfig()
 
 # R01 candidate-switch verification
 CANDIDATE_SWITCH_MAX_ACTIONS = 2
@@ -650,6 +654,15 @@ candidate_record_sequence = 0
 recorded_observation_ids: Dict[int, ScanObservation] = {}
 
 
+@dataclass(frozen=True)
+class RecordedObservationResult:
+    """One callback result; Change 2 records status without changing control."""
+
+    record: Optional[object]
+    saved: bool
+    position_decision: Optional[object] = None
+
+
 def create_ocr_record_store():
     """Create the best-effort stage-0 store for one application run."""
 
@@ -671,6 +684,9 @@ def create_ocr_record_store():
         aggregation_mode=R05_AGGREGATION_MODE,
         similarity_mode=R06_SIMILARITY_MODE,
         similarity_config=DEFAULT_OCR_SIMILARITY_CONFIG,
+        dynamic_end_version=DYNAMIC_END_VERSION,
+        dynamic_end_mode=DYNAMIC_END_DEFAULT_MODE,
+        dynamic_end_config=DYNAMIC_END_CONFIG.manifest_config(),
     )
 
 
@@ -724,7 +740,7 @@ def start_candidate_ocr_recording(
     return current_candidate_builder
 
 
-def record_ocr_observation(
+def _record_ocr_observation_result(
     observation: ScanObservation,
     capture_type,
     is_formal_screen: bool,
@@ -733,10 +749,10 @@ def record_ocr_observation(
     """Append one already-completed OCR result without triggering OCR again."""
 
     if current_candidate_builder is None or ocr_record_store is None:
-        return None
+        return RecordedObservationResult(None, False)
     observation_identity = id(observation)
     if observation_identity in recorded_observation_ids:
-        return None
+        return RecordedObservationResult(None, False)
     try:
         capture_type = (
             capture_type
@@ -782,8 +798,8 @@ def record_ocr_observation(
             confidence_threshold_source="run_manifest",
         )
         recorded_observation_ids[observation_identity] = observation
-        ocr_record_store.save_screen(record)
-        return record
+        saved = bool(ocr_record_store.save_screen(record))
+        return RecordedObservationResult(record, saved)
     except Exception as exc:
         ocr_record_store.save_error(
             type(exc).__name__,
@@ -795,7 +811,23 @@ def record_ocr_observation(
                 "capture_type": str(capture_type),
             },
         )
-        return None
+        return RecordedObservationResult(None, False)
+
+
+def record_ocr_observation(
+    observation: ScanObservation,
+    capture_type,
+    is_formal_screen: bool,
+    screen_index: Optional[int],
+):
+    """Preserve the legacy record return for non-callback callers."""
+
+    return _record_ocr_observation_result(
+        observation,
+        capture_type,
+        is_formal_screen,
+        screen_index,
+    ).record
 
 
 def record_detection_observation(
@@ -803,10 +835,10 @@ def record_detection_observation(
     capture_type: str,
     is_formal_screen: bool,
     screen_index: Optional[int],
-) -> None:
+) -> RecordedObservationResult:
     """Detector callback for formal scans and their existing confirmations."""
 
-    record_ocr_observation(
+    return _record_ocr_observation_result(
         observation,
         capture_type,
         is_formal_screen,
