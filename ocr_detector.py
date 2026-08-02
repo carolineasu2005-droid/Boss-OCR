@@ -241,6 +241,17 @@ class DynamicEndState:
             raise ValueError("recovery_used must be a boolean")
 
 
+@dataclass
+class ShadowPredictionAnalysis:
+    """Small per-scan shadow facts; this is not an event ledger."""
+
+    store_failed: bool = False
+    technical_failure: bool = False
+    rule_early_stop: bool = False
+    saw_effective_new_content: bool = False
+    content_evidence_complete: bool = True
+
+
 def accepted_ocr_items(
     items: Iterable[OCRItem],
     min_confidence: float,
@@ -694,6 +705,19 @@ class DetectionResult:
     interrupt_reason: Optional[str] = None
     scroll_bottom_candidate: bool = False
     recovery_reason: Optional[str] = None
+    dynamic_end_mode: Optional[str] = None
+    scan_slot_count: Optional[int] = None
+    normal_scroll_count: Optional[int] = None
+    unique_position_count: Optional[int] = None
+    ocr_attempt_count: Optional[int] = None
+    scroll_retry_count: Optional[int] = None
+    focus_restore_count: Optional[int] = None
+    first_predicted_end_screen: Optional[int] = None
+    first_predicted_end_reason: Optional[str] = None
+    prediction_would_miss_content: Optional[bool] = None
+    prediction_would_miss_rule_match: Optional[bool] = None
+    prediction_observation_complete: Optional[bool] = None
+    prediction_evidence_complete: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -819,6 +843,7 @@ class OCRKeywordDetector:
         self.interrupt_reason_provider = interrupt_reason_provider
         self.last_position_confirmation: Optional[PositionConfirmationResult] = None
         self.saw_scroll_bottom_candidate = False
+        self._shadow_prediction = ShadowPredictionAnalysis()
         self.normalization_config = config_with_effective_min_confidence(
             normalization_config,
             min_confidence,
@@ -873,6 +898,156 @@ class OCRKeywordDetector:
             state.last_comparable_record = record
             state.last_comparable_record_id = getattr(record, "screen_id", None)
             state.last_comparable_exact_hash = getattr(record, "exact_hash", None)
+
+    @staticmethod
+    def _has_complete_content_evidence(record: object) -> bool:
+        """Read only completed R05/R06 projections already attached to a record."""
+
+        if _enum_value(_record_value(record, "aggregation_status")) != "completed":
+            return False
+        result = _record_value(record, "similarity_result")
+        return (
+            result is not None
+            and _enum_value(getattr(result, "similarity_status", None)) == "completed"
+            and _enum_value(getattr(result, "effective_new_status", None))
+            in ("none", "present")
+        )
+
+    def _set_first_prediction(self, reason: str) -> None:
+        """Freeze the earliest shadow stop prediction; later evidence never replaces it."""
+
+        state = self.dynamic_end_state
+        if state.first_predicted_end_screen is None:
+            state.first_predicted_end_screen = state.scan_slot_count
+            state.first_predicted_end_reason = reason
+
+    def _consume_shadow_formal_callback(self, callback_result: object) -> None:
+        """Analyze existing formal-record evidence without influencing scan effects."""
+
+        if self.dynamic_end_state.mode == "off":
+            return
+        state = self.dynamic_end_state
+        analysis = self._shadow_prediction
+        has_prediction = state.first_predicted_end_screen is not None
+        saved = getattr(callback_result, "saved", False) is True
+        decision = getattr(callback_result, "position_decision", None)
+        record = getattr(callback_result, "record", None)
+        healthy = (
+            getattr(callback_result, "load_health", None) is True
+            and getattr(callback_result, "ocr_health", None) is True
+            and getattr(callback_result, "identity_health", None) is True
+        )
+
+        if not saved:
+            if has_prediction:
+                analysis.store_failed = True
+            return
+        if record is None or decision is None or not healthy:
+            if has_prediction:
+                analysis.technical_failure = True
+            return
+
+        position = getattr(decision, "position_status", None)
+        if position in ("unavailable", "uncertain"):
+            if has_prediction:
+                analysis.content_evidence_complete = False
+            state.consecutive_no_new_count = 0
+            return
+
+        if has_prediction and state.scan_slot_count > state.first_predicted_end_screen:
+            if _record_has_effective_new_content(record):
+                analysis.saw_effective_new_content = True
+            if not self._has_complete_content_evidence(record):
+                analysis.content_evidence_complete = False
+
+        if (
+            position == "same"
+            and not getattr(decision, "insufficient_evidence", True)
+        ):
+            self._set_first_prediction("possible_scroll_bottom")
+            state.consecutive_no_new_count = 0
+            return
+
+        if (
+            position == "changed"
+            and self._has_complete_content_evidence(record)
+            and not _record_has_uncertain_evidence(record)
+            and not _record_has_effective_new_content(record)
+        ):
+            state.consecutive_no_new_count += 1
+            if state.consecutive_no_new_count >= self.dynamic_end_config.no_new_text_threshold:
+                self._set_first_prediction("no_new_text_candidate")
+            return
+        state.consecutive_no_new_count = 0
+
+    def _consume_rule_confirmation(self, callback_result: object, confirmed: bool) -> None:
+        """Record the legacy early-stop boundary for an already-frozen prediction."""
+
+        if self.dynamic_end_state.first_predicted_end_screen is None:
+            return
+        if getattr(callback_result, "saved", False) is not True:
+            self._shadow_prediction.store_failed = True
+        if confirmed:
+            self._shadow_prediction.rule_early_stop = True
+
+    def _dynamic_result_fields(self, *, normal_completion: bool) -> dict:
+        """Project bounded shadow facts into the compatible scan result."""
+
+        state = self.dynamic_end_state
+        analysis = self._shadow_prediction
+        first_prediction = state.first_predicted_end_screen is not None
+        interrupt_reason = self._interrupt_reason()
+        if not first_prediction:
+            miss_content = None
+            miss_rule = None
+            observation_complete = None
+            evidence_complete = None
+        elif (
+            analysis.store_failed
+            or analysis.technical_failure
+            or interrupt_reason is not None
+        ):
+            miss_content = None
+            miss_rule = None
+            observation_complete = False
+            evidence_complete = False
+        elif analysis.rule_early_stop:
+            miss_content = None
+            miss_rule = True
+            observation_complete = False
+            evidence_complete = False
+        elif normal_completion:
+            observation_complete = True
+            miss_content = (
+                True if analysis.saw_effective_new_content
+                else False if analysis.content_evidence_complete else None
+            )
+            miss_rule = False
+            evidence_complete = (
+                analysis.content_evidence_complete
+                and miss_content is not None
+            )
+        else:
+            miss_content = None
+            miss_rule = None
+            observation_complete = False
+            evidence_complete = False
+        return {
+            "dynamic_end_mode": state.mode,
+            "scan_slot_count": state.scan_slot_count,
+            "normal_scroll_count": state.normal_scroll_count,
+            "unique_position_count": state.unique_position_count,
+            "ocr_attempt_count": state.ocr_attempt_count,
+            "scroll_retry_count": state.scroll_retry_count,
+            "focus_restore_count": state.focus_restore_count,
+            "first_predicted_end_screen": state.first_predicted_end_screen,
+            "first_predicted_end_reason": state.first_predicted_end_reason,
+            "prediction_would_miss_content": miss_content,
+            "prediction_would_miss_rule_match": miss_rule,
+            "prediction_observation_complete": observation_complete,
+            "prediction_evidence_complete": evidence_complete,
+            "interrupt_reason": interrupt_reason,
+        }
 
     def _interrupt_reason(self) -> Optional[str]:
         """Read an injected stop fact without creating a new stop mechanism."""
@@ -951,6 +1126,7 @@ class OCRKeywordDetector:
             callback_result, is_formal_screen=False,
         )
         confirmed = confirmation.matched_rule == first.matched_rule
+        self._consume_rule_confirmation(callback_result, confirmed)
         return DetectionResult(
             success=True,
             confirmed_match=confirmed,
@@ -963,6 +1139,7 @@ class OCRKeywordDetector:
                 self.last_position_confirmation.reason
                 if self.last_position_confirmation is not None else None
             ),
+            **self._dynamic_result_fields(normal_completion=False),
         )
 
     def _position_confirmation_capture_type(
@@ -1060,6 +1237,8 @@ class OCRKeywordDetector:
         self._update_dynamic_end_state(
             callback_result, is_formal_screen=is_formal_screen,
         )
+        if is_formal_screen:
+            self._consume_shadow_formal_callback(callback_result)
 
         if confirmation.matched_rule is not None:
             recovery = PositionConfirmationResult(
@@ -1217,6 +1396,7 @@ class OCRKeywordDetector:
         self.last_observation_result = None
         self.last_position_confirmation = None
         self.saw_scroll_bottom_candidate = False
+        self._shadow_prediction = ShadowPredictionAnalysis()
         promoted_slot_to_skip = None
         try:
             for scan_number in range(1, self.max_scans + 1):
@@ -1249,6 +1429,7 @@ class OCRKeywordDetector:
                 self._update_dynamic_end_state(
                     callback_result, is_formal_screen=True,
                 )
+                self._consume_shadow_formal_callback(callback_result)
                 if first is not first_observation:
                     logger.info(
                         "OCR scan %s/%s: %s items, %.3fs, match=%r",
@@ -1292,8 +1473,15 @@ class OCRKeywordDetector:
                     self.last_position_confirmation.reason
                     if self.last_position_confirmation is not None else None
                 ),
+                **self._dynamic_result_fields(
+                    normal_completion=(
+                        self.dynamic_end_state.scan_slot_count
+                        >= min(self.max_scans, 8)
+                    ),
+                ),
             )
         except Exception as exc:
+            self._shadow_prediction.technical_failure = True
             logger.error(
                 "OCR keyword detection failed error_type=%s",
                 type(exc).__name__,
@@ -1304,4 +1492,5 @@ class OCRKeywordDetector:
                 scans_completed=len([item for item in observations if item.scan_number]),
                 observations=observations,
                 error=str(exc),
+                **self._dynamic_result_fields(normal_completion=False),
             )

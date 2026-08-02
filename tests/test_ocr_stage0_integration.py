@@ -5,7 +5,7 @@ import simple_brush
 import ocr_normalization
 from ocr_detector import DynamicEndConfig, OCRKeywordDetector, ScanObservation
 from ocr_normalization import NormalizationBox, normalize_ocr_text
-from ocr_records import CaptureStatus, CaptureType, RunStatus
+from ocr_records import CandidateOcrDocument, CaptureStatus, CaptureType, RunStatus
 from ocr_text import OCRItem
 
 
@@ -181,6 +181,10 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
             [True, False],
         )
         self.assertEqual(store.screens[0].raw_boxes[0].raw_text, "虚构 Python")
+        self.assertEqual(store.screens[0].position_status, "initial")
+        self.assertEqual(store.screens[0].page_change_status, "initial")
+        self.assertEqual(store.screens[0].prediction_reason, "initial_screen")
+        self.assertEqual(store.screens[0].dynamic_end_version, "r07-v1")
         for record in store.screens:
             self.assertEqual(record.normalization_status.value, "completed")
             self.assertEqual(record.normalization_version, "r04-v1")
@@ -354,6 +358,81 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
                     CaptureType.POSITION_CONFIRMATION,
                     [record.capture_type for record in store.screens],
                 )
+
+    def test_shadow_candidate_summary_projects_nullable_prediction_fields(self):
+        same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2
+        store, _capture, _scroll, _wait, _restore, _detector, result = (
+            self._run_recovery_detector(
+                mode="shadow", texts=(same_text,) * 3, max_scans=3,
+            )
+        )
+        document = simple_brush.finalize_current_candidate_recording(
+            CaptureStatus.COMPLETED,
+            "existing_flow_completed",
+            detection_result=result,
+        )
+
+        self.assertEqual(document.dynamic_end_mode, "shadow")
+        self.assertIsNone(document.dynamic_end_reason)
+        self.assertEqual(document.first_predicted_end_screen, 2)
+        self.assertEqual(document.first_predicted_end_reason, "possible_scroll_bottom")
+        self.assertIsNone(document.prediction_would_miss_content)
+        self.assertFalse(document.prediction_would_miss_rule_match)
+        self.assertTrue(document.prediction_observation_complete)
+        self.assertFalse(document.prediction_evidence_complete)
+        self.assertEqual(document.versions["dynamic_end"], "r07-v1")
+        self.assertIs(store.candidates[0], document)
+        restored = CandidateOcrDocument.from_dict(document.to_dict())
+        self.assertEqual(restored.first_predicted_end_screen, 2)
+        self.assertIsNone(restored.prediction_would_miss_content)
+
+    def test_shadow_store_failure_keeps_legacy_scan_and_invalidates_false_conclusions(self):
+        same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2
+        store = FakeStore()
+        original_save_screen = store.save_screen
+        save_count = 0
+
+        def save_screen(record):
+            nonlocal save_count
+            save_count += 1
+            was_failed = store.fail_screens
+            store.fail_screens = save_count == 3
+            try:
+                return original_save_screen(record)
+            finally:
+                store.fail_screens = was_failed
+
+        store.save_screen = Mock(side_effect=save_screen)
+        _store, capture, scroll, wait, restore, detector, result = (
+            self._run_recovery_detector(
+                mode="shadow", texts=(same_text,) * 3, max_scans=3, store=store,
+            )
+        )
+
+        self.assertEqual(store.save_screen.call_count, 3)
+        self.assertEqual(capture.calls, 3)
+        self.assertEqual(scroll.call_count, 2)
+        self.assertEqual(wait.call_count, 2)
+        restore.assert_not_called()
+        self.assertEqual(detector.dynamic_end_state.scan_slot_count, 3)
+        self.assertIsNone(result.prediction_would_miss_content)
+        self.assertIsNone(result.prediction_would_miss_rule_match)
+        self.assertFalse(result.prediction_evidence_complete)
+
+    def test_shadow_detector_never_enters_upper_action_finalize_next_or_refresh_flow(self):
+        same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2
+        with patch.object(simple_brush, "perform_favorite_action") as action, \
+             patch.object(simple_brush, "finalize_current_candidate_recording") as finalize, \
+             patch.object(simple_brush, "next_candidate") as next_candidate, \
+             patch.object(simple_brush, "refresh_page") as refresh:
+            self._run_recovery_detector(
+                mode="shadow", texts=(same_text,) * 3, max_scans=3,
+            )
+
+        action.assert_not_called()
+        finalize.assert_not_called()
+        next_candidate.assert_not_called()
+        refresh.assert_not_called()
 
     def test_safe_first_same_confirms_once_without_early_end(self):
         same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2

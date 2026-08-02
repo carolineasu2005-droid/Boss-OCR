@@ -932,10 +932,65 @@ def candidate_capture_status(detection_result):
     return CaptureStatus.COMPLETED, "existing_flow_completed"
 
 
+def _attach_dynamic_end_summary(document, detection_result):
+    """Project the detector's bounded R07 facts into one candidate document."""
+
+    if document is None or detection_result is None:
+        return document
+    mode = getattr(detection_result, "dynamic_end_mode", None)
+    if mode is None:
+        return document
+    versions = dict(document.versions)
+    versions["dynamic_end"] = DYNAMIC_END_VERSION
+    fields = {
+        "dynamic_end_mode": mode,
+        "dynamic_end_reason": getattr(
+            detection_result, "dynamic_end_reason", None,
+        ),
+        "abort_reason": getattr(detection_result, "abort_reason", None),
+        "scan_slot_count": getattr(detection_result, "scan_slot_count", None),
+        "normal_scroll_count": getattr(
+            detection_result, "normal_scroll_count", None,
+        ),
+        "unique_position_count": getattr(
+            detection_result, "unique_position_count", None,
+        ),
+        "ocr_attempt_count": getattr(
+            detection_result, "ocr_attempt_count", None,
+        ),
+        "scroll_retry_count": getattr(
+            detection_result, "scroll_retry_count", None,
+        ),
+        "focus_restore_count": getattr(
+            detection_result, "focus_restore_count", None,
+        ),
+        "first_predicted_end_screen": getattr(
+            detection_result, "first_predicted_end_screen", None,
+        ),
+        "first_predicted_end_reason": getattr(
+            detection_result, "first_predicted_end_reason", None,
+        ),
+        "prediction_would_miss_content": getattr(
+            detection_result, "prediction_would_miss_content", None,
+        ),
+        "prediction_would_miss_rule_match": getattr(
+            detection_result, "prediction_would_miss_rule_match", None,
+        ),
+        "prediction_observation_complete": getattr(
+            detection_result, "prediction_observation_complete", None,
+        ),
+        "prediction_evidence_complete": getattr(
+            detection_result, "prediction_evidence_complete", None,
+        ),
+    }
+    return replace(document, versions=versions, **fields)
+
+
 def finalize_current_candidate_recording(
     capture_status: CaptureStatus,
     end_reason: Optional[str],
     abort_reason: Optional[str] = None,
+    detection_result: Optional[DetectionResult] = None,
 ):
     """Save one candidate document and release its builder best-effort."""
 
@@ -952,6 +1007,7 @@ def finalize_current_candidate_recording(
             end_reason=end_reason,
             abort_reason=abort_reason,
         )
+        document = _attach_dynamic_end_summary(document, detection_result)
         if ocr_record_store is not None:
             ocr_record_store.save_candidate(
                 document,
@@ -973,6 +1029,7 @@ def finalize_current_candidate_recording(
 
 def finalize_active_candidate_for_stop(
     exception_type: Optional[str] = None,
+    detection_result: Optional[DetectionResult] = None,
 ):
     """Finalize an unfinished current candidate using existing stop state."""
 
@@ -983,23 +1040,27 @@ def finalize_active_candidate_for_stop(
             CaptureStatus.ABORTED,
             None,
             exception_type,
+            detection_result,
         )
     if stop_reason == "esc":
         return finalize_current_candidate_recording(
             CaptureStatus.INTERRUPTED,
             None,
             "user_interrupted",
+            detection_result,
         )
     if stop_reason == "run_duration_elapsed":
         return finalize_current_candidate_recording(
             CaptureStatus.INTERRUPTED,
             None,
             "runtime_expired",
+            detection_result,
         )
     return finalize_current_candidate_recording(
         CaptureStatus.ABORTED,
         None,
         stop_reason or "existing_flow_aborted",
+        detection_result,
     )
 
 
@@ -3767,7 +3828,9 @@ def run():
                         first_observation=first_observation,
                     )
                     if not view_completed:
-                        finalize_active_candidate_for_stop()
+                        finalize_active_candidate_for_stop(
+                            detection_result=detection_result,
+                        )
                         break
 
                     capture_status, capture_end_reason = (
@@ -3785,6 +3848,7 @@ def run():
                         finalize_current_candidate_recording(
                             capture_status,
                             capture_end_reason,
+                            detection_result=detection_result,
                         )
                         if previous_candidate_context is None:
                             if context_reason != 'stopped':
@@ -3806,6 +3870,7 @@ def run():
                         finalize_current_candidate_recording(
                             capture_status,
                             capture_end_reason,
+                            detection_result=detection_result,
                         )
                 else:
                     total_viewed += 1

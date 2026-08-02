@@ -268,6 +268,190 @@ class FirstSameRecoveryFailureTests(unittest.TestCase):
         self.assertEqual(detector.detect(single_rule("absent")).recovery_reason, "runtime_expired")
 
 
+class ShadowPredictionTests(unittest.TestCase):
+    @staticmethod
+    def _record(index, *, effective_new=False, protected_short=False, completed_evidence=True):
+        result = None
+        aggregation_status = "not_attempted"
+        if completed_evidence:
+            aggregation_status = "completed"
+            result = SimpleNamespace(
+                similarity_status="completed",
+                effective_new_status=(
+                    "present" if (effective_new or protected_short) else "none"
+                ),
+                has_effective_new_text=effective_new,
+                effective_new_segment_count=1 if effective_new else 0,
+                effective_new_decisions=(
+                    (SimpleNamespace(reason="short_text_protected", decision="effective"),)
+                    if protected_short else ()
+                ),
+                warning_codes=(),
+            )
+        return SimpleNamespace(
+            screen_id="shadow-{0}".format(index),
+            exact_hash=("a" if index < 3 else chr(ord("a") + index)) * 64,
+            fingerprint_version="r03-v1",
+            aggregation_status=aggregation_status,
+            uncertain_segment_ids=(),
+            uncertain_segment_count=0,
+            uncertain_char_count=0,
+            aggregation_duplicate_risk=None,
+            aggregation_warning_codes=(),
+            has_effective_new_text=effective_new,
+            similarity_result=result,
+        )
+
+    def _run(
+        self,
+        positions,
+        *,
+        effective_new_at=(),
+        protected_short_at=(),
+        completed_evidence=True,
+        mode="shadow",
+        pages=None,
+        interrupt_reason_provider=None,
+        saved_at=(),
+        unhealthy_at=(),
+    ):
+        formal_calls = 0
+        capture = FakeCapture()
+        backend = FakeBackend(pages or ["absent"] * (len(positions) + 1))
+        scroll = Mock()
+        wait = Mock()
+
+        def callback(_observation, capture_type, is_formal, _screen_index):
+            nonlocal formal_calls
+            if is_formal:
+                formal_calls += 1
+                index = formal_calls
+                position = positions[index - 1]
+                healthy = index not in unhealthy_at
+                return SimpleNamespace(
+                    record=self._record(
+                        index,
+                        effective_new=index in effective_new_at,
+                        protected_short=index in protected_short_at,
+                        completed_evidence=completed_evidence,
+                    ),
+                    saved=index not in saved_at,
+                    position_decision=PositionDecision(
+                        position,
+                        "initial" if position == "initial" else (
+                            "same" if position == "same" else "changed"
+                        ),
+                        None if index == 1 else "shadow-{0}".format(index - 1),
+                        "test",
+                        position in ("uncertain", "unavailable"),
+                    ),
+                    load_health=healthy,
+                    ocr_health=healthy,
+                    identity_health=healthy,
+                )
+            return SimpleNamespace(record=self._record(99), saved=True)
+
+        detector = OCRKeywordDetector(
+            backend=backend,
+            capture=capture,
+            region=ScreenRegion(0, 0, 100, 100),
+            max_scans=len(positions),
+            scroll=scroll,
+            wait=wait,
+            observation_callback=callback,
+            dynamic_end_config=DynamicEndConfig(mode=mode),
+            interrupt_reason_provider=interrupt_reason_provider,
+        )
+        result = detector.detect(single_rule("MATCH"))
+        return capture, backend, scroll, wait, detector, result
+
+    def test_shadow_effect_sequence_matches_off_and_keeps_legacy_rule_return(self):
+        args = dict(
+            positions=("initial", "same", "changed"),
+            pages=("absent", "absent", "MATCH", "MATCH"),
+        )
+        off = self._run(mode="off", **args)
+        shadow = self._run(mode="shadow", **args)
+        for off_value, shadow_value in zip(off[:4], shadow[:4]):
+            if isinstance(off_value, Mock):
+                self.assertEqual(off_value.call_args_list, shadow_value.call_args_list)
+            else:
+                self.assertEqual(off_value.calls, shadow_value.calls)
+        self.assertTrue(shadow[-1].confirmed_match)
+        self.assertIsNone(shadow[-1].dynamic_end_reason)
+        self.assertEqual(shadow[-1].first_predicted_end_screen, 2)
+        self.assertEqual(shadow[-1].first_predicted_end_reason, "possible_scroll_bottom")
+        self.assertTrue(shadow[-1].prediction_would_miss_rule_match)
+        self.assertIsNone(shadow[-1].prediction_would_miss_content)
+
+    def test_shadow_prediction_true_false_null_and_first_prediction_is_frozen(self):
+        _capture, _backend, _scroll, _wait, _detector, true_result = self._run(
+            ("initial", "same", "changed", "changed"),
+            effective_new_at=(3,),
+        )
+        self.assertEqual(true_result.first_predicted_end_screen, 2)
+        self.assertEqual(true_result.first_predicted_end_reason, "possible_scroll_bottom")
+        self.assertTrue(true_result.prediction_would_miss_content)
+        self.assertFalse(true_result.prediction_would_miss_rule_match)
+        self.assertTrue(true_result.prediction_observation_complete)
+        self.assertTrue(true_result.prediction_evidence_complete)
+
+        _capture, _backend, _scroll, _wait, _detector, false_result = self._run(
+            ("initial", "same", "changed", "changed"),
+        )
+        self.assertFalse(false_result.prediction_would_miss_content)
+        self.assertFalse(false_result.prediction_would_miss_rule_match)
+        self.assertTrue(false_result.prediction_evidence_complete)
+
+        _capture, _backend, _scroll, _wait, _detector, short_result = self._run(
+            ("initial", "same", "changed"), protected_short_at=(3,),
+        )
+        self.assertTrue(short_result.prediction_would_miss_content)
+
+        _capture, _backend, _scroll, _wait, _detector, disabled_result = self._run(
+            ("initial", "same", "changed"), completed_evidence=False,
+        )
+        self.assertIsNone(disabled_result.prediction_would_miss_content)
+        self.assertFalse(disabled_result.prediction_would_miss_rule_match)
+        self.assertTrue(disabled_result.prediction_observation_complete)
+        self.assertFalse(disabled_result.prediction_evidence_complete)
+
+    def test_shadow_marks_late_content_and_insufficient_cases_without_new_effects(self):
+        for changed_at in (7, 8):
+            positions = ["initial", "same"] + ["changed"] * 6
+            _capture, _backend, _scroll, _wait, _detector, result = self._run(
+                tuple(positions), effective_new_at=(changed_at,),
+            )
+            with self.subTest(changed_at=changed_at):
+                self.assertTrue(result.prediction_would_miss_content)
+                self.assertEqual(result.first_predicted_end_screen, 2)
+
+        for positions in (("initial", "same", "uncertain"), ("initial", "same", "unavailable")):
+            _capture, _backend, _scroll, _wait, _detector, result = self._run(positions)
+            self.assertIsNone(result.prediction_would_miss_content)
+            self.assertFalse(result.prediction_evidence_complete)
+
+        _capture, _backend, _scroll, _wait, _detector, result = self._run(
+            ("initial", "same", "changed"), saved_at=(3,),
+        )
+        self.assertIsNone(result.prediction_would_miss_content)
+        self.assertIsNone(result.prediction_would_miss_rule_match)
+        self.assertFalse(result.prediction_evidence_complete)
+
+    def test_shadow_interrupts_are_nullable_and_do_not_change_effects(self):
+        baseline = self._run(("initial", "same", "changed"))
+        interrupted = self._run(
+            ("initial", "same", "changed"),
+            interrupt_reason_provider=lambda: "runtime_expired",
+        )
+        self.assertEqual(baseline[0].calls, interrupted[0].calls)
+        self.assertEqual(baseline[2].call_args_list, interrupted[2].call_args_list)
+        self.assertEqual(baseline[3].call_args_list, interrupted[3].call_args_list)
+        self.assertEqual(interrupted[-1].interrupt_reason, "runtime_expired")
+        self.assertIsNone(interrupted[-1].prediction_would_miss_content)
+        self.assertIsNone(interrupted[-1].prediction_would_miss_rule_match)
+
+
 def render_parameterized_log(call):
     message, *arguments = call.args
     return message % tuple(arguments)
