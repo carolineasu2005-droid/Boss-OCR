@@ -1,150 +1,139 @@
 # R06 OCR Page Similarity / Effective-New — Change 7 Independent Final Acceptance
 
 Date: 2026-08-02
-Scope: independent synthetic acceptance rerun after the consolidated Store
-ownership corrective. This is not a corrective implementation session.
+Scope: independent synthetic automation acceptance only. No production code, configuration, schema, threshold, fixture, dependency, workflow, log, or run-data content was changed.
 
 ## 1. Decision
 
-**R06 automated final acceptance: BLOCKED.**
+**R06 automated final acceptance: PASS.**
 
-The rerun found one new stable production Store ownership defect,
-`R06-AUDIT-002`. Per the Change 7 rule, no production code was changed. The
-remaining safe matrices were nevertheless run in fresh synthetic processes and
-`TemporaryDirectory` instances. Their passing results do not override this
-blocker.
+**R05 formal final Acceptance: BLOCKED.** The historical required run recorded
+`8x64_unique_pure p95 = 22.0040 ms`, above the frozen 20 ms gate. That status
+is not changed by this acceptance's passing current R05 benchmark.
+
+**R05 prerequisite: Satisfied through maintainer waiver.** This is not an R05
+formal final Acceptance PASS.
+
+**Production activation: NOT APPROVED.** R05 and R06 production defaults remain
+disabled. R06 is eligible to proceed to R07 only under disabled-by-default and
+synthetic-validation constraints; real-page production record activation is not
+approved.
 
 ## 2. Git baseline and scope gate
 
 | Item | Result |
-| --- | --- |
-| Branch / HEAD | `main...origin/main [ahead 10]` / `3d14276d042693eef9d011cb1e77d9dde8830289` |
-| R05 implementation | `f02209c` |
-| R05 waiver | `c5ac8dc`, Git-tracked |
-| R06 Changes 2--5 | `0e0deca` |
-| R06 Change 6 | `ce33f34` |
-| Summary fail-open corrective | `a9674d8` |
-| Digest lifecycle corrective | `4325b1f` |
-| Ownership corrective commit | **none: the corrective is staged but not committed** |
+|---|---|
+| Branch / HEAD | `main...origin/main [ahead 12]` / `3a3b921235dbfc996406aa0c530ff9bdb75aaea4` |
+| Summary fail-open Corrective | `a9674d847ff3bc58cd18d59a7bee15c1a63e44e3` |
+| Screen-digest lifecycle Corrective | `4325b1f4c128c66db60b736362ec3aff7868d4fb` |
+| Consolidated ownership Corrective and AUDIT-002 binding | `3751e6c2441f62cfc8eb84a43587011395a566cb` |
+| Prior blocker record / acceptance baseline | `3a3b921235dbfc996406aa0c530ff9bdb75aaea4` |
+| Pre-report tracked production/test changes | none |
+| Pre-report staged changes | none |
+| Untracked user files | `README.md`, `docs/project-review.zip`, `venv-packages-before-reinstall.txt`; untouched |
+| Acceptance report | this allowed, tracked report-only modification; not ignored |
+| `git diff --check`, cached, and `HEAD` checks | all pass, with no whitespace errors |
 
-The worktree contains staged changes to `ocr_store.py`, `simple_brush.py`,
-three tests, and two corrective reports, plus the pre-existing untracked
-`README.md`, `docs/project-review.zip`, and
-`venv-packages-before-reinstall.txt`. This violates the required clean,
-auditable Change 7 baseline and is an independent acceptance gate blocker.
-`git diff --check` is clean only for the unstaged diff; both
-`git diff --cached --check` and `git diff HEAD --check` report four trailing
-whitespace findings in the two staged corrective reports. No user file was
-cleaned, staged, committed, pushed, tagged, or otherwise changed by this
-acceptance except this report.
+The corrective code was committed before this acceptance. No prohibited Git
+operation was run; in particular, no add, commit, push, tag, reset, clean,
+restore, or checkout was used.
 
-## 3. R05 prerequisite and production status
+## 3. Contract and static audit
 
-| Item | Status |
-| --- | --- |
-| R05 formal final Acceptance | **BLOCKED** (historical strict tail: `22.0040 ms > 20 ms`) |
-| R05 prerequisite | **Satisfied through maintainer waiver** |
-| R06 automated Acceptance | **BLOCKED** |
-| R05 / R06 defaults | `disabled` / `disabled` |
-| R07 | Not released |
-| Real-page record activation | **NOT APPROVED** |
+The RPD, TID, Change 1--6 reports, three Corrective reports, prior acceptance,
+R05 acceptance/waiver, required production modules, and R03--R06, Store,
+Replay, Sidecar, Builder, page-flow, and benchmark tests were audited.
 
-The waiver does not make R05 formal Acceptance PASS.
+| Area | Result |
+|---|---|
+| Defaults | `R05_AGGREGATION_MODE = disabled`; `R06_SIMILARITY_MODE = disabled` |
+| Disabled projection | screen result and candidate summary null; manifest mode disabled and other R06 identity null; no zero/completed projection |
+| Disabled execution | no R05 aggregator, R06 evaluator/context, resolver, n-gram, SimHash, R05 accounting, effective-new, or R06 sidecar construction |
+| Design authority | R03 exact hash remains sole exact authority; R04 normalizer and R05 diff/split-merge authority are reused, not duplicated |
+| R06 model | nested screen result is authoritative; top-level fields are compatibility projections; summary is recomputed from screen results |
+| Reference | identity/index-based; not JSONL, list, Store-return, or container-order based |
+| Boundaries | no R07 dynamic-bottom logic, AI/LLM/embedding/NER, SQLite, UI text blacklist, or R06 split-merge artifact |
+| Page control flow | static field-use search found no R06 signal in scroll, end/stop, switch, keyword, favorite, forward, next, refresh, or ESC control |
 
-## 4. Production defect
+`git grep -n "save_candidate("` found one production caller: `simple_brush.py`.
+It passes `owner_candidate_record_id=builder.candidate_record_id`; the Builder's
+identity is the finalized document identity. The compatibility fallback is
+limited to valid document/run identities whose embedded screens all agree.
 
-### R06-AUDIT-002 — trusted owner is not bound to the candidate being written
+## 4. Synthetic matrix results
 
-Severity: **P1**. Location: `JsonlOcrRecordStore.save_candidate()`.
+All listed matrix results are PASS unless stated NOT RUN.
 
-The new Store-owned index correctly stops an unverified embedded screen from
-selecting cleanup ownership. However, when the caller supplies the trusted
-Builder owner, the Store does not require that owner to equal the document's
-`candidate_record_id`. A self-consistent document B with B's saved screen is
-therefore accepted while the declared terminal owner is A.
+| Matrix | Evidence and result |
+|---|---|
+| Schema 1.0--1.3 | Reader compatibility, future additive fields, required/type/enum/warning/identity validation, null/false/zero, Unicode, ordering, duplicate IDs, disabled and record projections: PASS |
+| Reference and algorithm | no-reference/adjacent/explicit/legacy/strict-tolerant references; n=2/3/4 multiset Dice, frozen weighted normalization, 64-bit SHA-256 big-endian SimHash, Unicode, technical tokens, cross-process determinism, 100000 boundary and pre-Counter 100001 rejection: PASS |
+| Accounting and conflict | matched/new/uncertain partitions, count/ratio recomputation, zero denominator, R05 projection, partial/failed/not-attempted, exact/R04/R05/R06 cross-layer conflict: PASS |
+| Effective-new / UI / class | all emitted reasons, protected short terms and structured dates/versions/ranges, conservative uncertain handling, 2/3-screen geometry evidence, no text blacklist, all neutral comparison classes: PASS |
+| Builder and summary fail-open | single evaluation, R05-before-R06, immutable saved result, fallback from finished results only, sanitized warning, no repeat OCR/R03/R04/R05/R06, context/weakref release and A-to-B continuation: PASS |
+| Store normal lifecycle | 1/8 screens, A/B isolation, out-of-order embedded screens, finalize/close/repeated close, disabled/failure limit/manifest/screen failures: PASS |
+| AUDIT-001 | document/embedded run, candidate, and screen identity permutations; mixed A/B screens; no candidate write or screen modification; only trusted terminal owner released: PASS |
+| AUDIT-002 binding | `document_b` under trusted owner A and reverse A/B strictly reject before serialization/append; only supplied owner releases; B/A peer state remains; correct owner then saves: PASS |
+| A/B/C isolation | owner A plus document B releases A only, retains B/C, then B/C finalize correctly: PASS |
+| Digest/content and I/O failure | captured-at, result/reference/warning/summary changes, missing/duplicate/extra/fewer screens; serialization/open/append/flush failure best effort and later candidate viability: PASS |
+| JSONL / Store | saved screen and embedded candidate screen equality; Store does not recompute; manifest identity matches: PASS |
+| Replay | 1.0 through 1.3 record/disabled, online equality, strict sanitized rejection, tolerant structured issue, injected screen/summary failure and source immutability: PASS |
+| Sidecar | exclusive create, existing destination, manifest-first, deterministic sort, override digest, source/duplicate checks and I/O failure recovery; no source mutation, OCR body, contact data, or full bbox: PASS |
+| Page zero impact | synthetic disabled/record/error spy paths preserve OCR, screenshot, load/retry, scroll, wait, 8-screen limit, clicks, switch, focus, refresh, rule/action, ESC, and stop behavior: PASS |
 
-Minimal synthetic reproduction, in a fresh `TemporaryDirectory`:
+## 5. Store trusted-ownership stress and release
 
-1. Build and save one valid record-mode screen for A and one for B.
-2. Call `save_candidate(document_B, owner_candidate_record_id="candidate-a")`.
-3. Observe `True`, one B candidate JSONL line, A released, and B's digest and
-   ownership-index entry retained.
+The independent `TemporaryDirectory` stress invocation ran the five required
+1,000-path groups: success, digest mismatch, identity mismatch, owner/document
+mismatch, and candidate-append failure. It passed in 52.7491 s; Python
+`tracemalloc` peak for this test process was 20,505.22 KiB. Each loop asserts
+the digest cache and ownership index are empty after its terminal path (or that
+only the explicitly unfinalized peer remains), verifies cross-candidate
+isolation, and closes with both mappings empty. The owner/document group writes
+1,000 correct documents after each rejected trusted-owner call; candidate-line
+and screen-line assertions pass in the relevant success/failure groups.
 
-Observed terminal state:
+## 6. Performance, determinism, and resources
+
+| Benchmark | Current result |
+|---|---|
+| R04 | all eight synthetic rows deterministic; largest peak 999.02 KiB; PASS |
+| R05 | required gates, contract blockers, determinism-100, reference release-100, disabled constructor isolation, and pure/record equivalence all PASS; 8x64 p50/p95 15.7490/17.0837 ms (<=20) |
+| R06 20k | p50/p95: exact 6.4457/8.2025, 50% changed 10.2574/10.9015, repeated 5.3730/7.0124 ms; all <=15 ms |
+| R06 eight adjacent | p50/p95 14.1451/16.2484 ms; <=100 ms |
+| R06 memory | maximum measured scenario peak 592.38 KiB; <=16 MiB |
+| R05-only / R06-only / combined Builder | p95 2.6195 / 4.0336 / 7.2462 ms |
+| Replay / Sidecar | p95 5.0731 / 17.2770 ms |
+
+Current R05 performance is recorded as supporting regression evidence only; it
+does not supersede the historical formal BLOCKED verdict.
+
+## 7. Full verification
 
 ```text
-save_B_as_owner_A=True
-digest keys=[('run-test', 'candidate-b', 'candidate-b-screen-1')]
-ownership keys=[('run-test', 'candidate-b')]
-candidate_lines=1
+python -m unittest [requested 10 R03--R06/Store/Replay/Builder/page modules] -v: 591 passed
+python -m unittest discover -s tests -q: 694 passed
+python -m tests.benchmark_r04_normalization: PASS
+python -m tests.benchmark_r05_aggregation: PASS
+python -m tests.benchmark_r06_similarity: PASS
+python -m compileall -q [required production modules and tests]: PASS
+python -m pip check: PASS
+git diff --check; git diff --cached --check; git diff HEAD --check: PASS
 ```
 
-Required contract: reject this mismatched terminal call, write no candidate
-line, release only trusted owner A, preserve B, and allow B to be finalized
-later. The current behavior can write a candidate under the wrong trusted
-terminal context and leaves B lifetime state until a later B finalize or
-`close()`. It is not a real-page issue and does not expose OCR body text, but
-it breaks the Store ownership boundary and can create cross-candidate retained
-state.
+## 8. Privacy, platform, and NOT RUN
 
-Common root cause: incomplete binding between the new Store-owned cleanup
-owner and the candidate document being persisted. It is related to, but not a
-repeat of, the repaired `R06-AUDIT-001` inference flaw.
+Only synthetic fixtures, `TemporaryDirectory` locations, temporary JSONL and
+sidecar data, and Python subprocesses were used. The before/after inventories
+of `logs/` and `data/ocr_runs/` match exactly by filename, size, mtime, and
+SHA-256. Their contents were not read.
 
-Required corrective: narrowly bind a supplied owner to the document identity
-before candidate validation/write, add the A-owner/B-document self-consistent
-matrix and continuation assertions, then commit it separately. Do not relax
-identity/digest validation, globally clear state, or enable record mode.
+Windows real BOSS page: **NOT RUN**. Real candidate data: **NOT USED**. macOS
+GUI/browser/package: **NOT RUN**. No production record activation was attempted.
 
-## 5. Completed PASS evidence (non-blocking matrices)
+## 9. Disposition
 
-| Area | Evidence / result |
-| --- | --- |
-| Schema, reference, n-gram, SimHash, accounting, effective-new, UI/class | Existing synthetic matrices rerun in the 690-test discovery suite: PASS |
-| Builder/finalize and prior summary fail-open | Candidate A exception then B continuation, summary fallback, and context release tests: PASS |
-| Store lifecycle already covered | 4 x 1000 success/digest/identity/append terminal-path test: PASS for its covered matrix; `close()` idempotent |
-| Replay and Sidecar | Schema 1.0--1.3, strict/tolerant replay, source immutability, exclusive sidecar and deterministic-order tests: PASS |
-| Page isolation | Synthetic spy/mock disabled/record/error paths: PASS; static search found no R06 field used for scrolling, stop, switching, rule, favorite, forward, refresh, next, or ESC control |
-| Production call sites | Only production caller is `simple_brush.py`; it passes `builder.candidate_record_id`. Store fallback requires document/embedded-screen agreement. The missing owner/document binding remains the blocker above. |
-| Defaults | `R05_AGGREGATION_MODE` and `R06_SIMILARITY_MODE` are `disabled`: PASS |
-| Compile / dependency | `compileall -q` and `pip check`: PASS |
-
-## 6. Performance and determinism
-
-- Full discovery: **690 tests, OK**.
-- R04 benchmark: all eight scenarios deterministic; 500-box maximum p95
-  17.9548 ms and peak 999.02 KiB.
-- R05 benchmark: `required_performance_gates_pass=true`; frozen
-  `8x64_unique_pure` p95 16.5298 ms (limit 20 ms), record projection p95
-  23.2128 ms (limit 30 ms).
-- R06 benchmark: `required_performance_gates_pass=true`; 20k p95 values
-  8.0542 / 12.4037 / 7.3442 ms (all <= 15 ms), 8-adjacent p95 15.5767 ms
-  (<= 100 ms), maximum peak 592.38 KiB (< 16 MiB).
-- Combined synthetic 8-screen R05+R06 builder p95 7.8013 ms; replay p95
-  5.0407 ms; sidecar p95 18.8326 ms. The frozen TID defines no additional
-  combined hard gate.
-
-No determinism, linearity, or memory-release failure other than
-`R06-AUDIT-002` was found in the completed synthetic checks.
-
-## 7. BLOCKED and NOT RUN
-
-| Status | Item / reason |
-| --- | --- |
-| BLOCKED | R06 final automated Acceptance: `R06-AUDIT-002` P1 and dirty/uncommitted corrective baseline |
-| BLOCKED | Store trusted-owner matrix: self-consistent B document under trusted A owner is accepted |
-| NOT RUN | Windows real BOSS page: prohibited; no activation authorization |
-| NOT RUN | Real candidate data: prohibited; synthetic fixtures only |
-| NOT RUN | macOS GUI/browser/package validation: outside this Windows synthetic acceptance |
-
-No other required synthetic matrix was skipped merely because the defect was
-found. No real log or run-data body was read; all direct reproducers used
-temporary directories.
-
-## 8. Disposition
-
-R06 cannot proceed to R07 and real-page production recording is **NOT
-APPROVED**. First complete a separate, committed corrective for
-`R06-AUDIT-002`, clean the corrective-report whitespace and worktree baseline,
-then rerun Change 7 from a new independent baseline. This report must not be
-used as a PASS substitute.
+All automated R06 hard gates passed on the committed corrective baseline. There
+are no R06 automated blockers from this acceptance. R05 remains formally
+BLOCKED, its limited prerequisite is the maintainer waiver, both defaults remain
+disabled, and production record / real-page activation remains **NOT APPROVED**.
