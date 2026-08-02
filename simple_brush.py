@@ -689,7 +689,7 @@ def create_ocr_record_store():
         similarity_mode=R06_SIMILARITY_MODE,
         similarity_config=DEFAULT_OCR_SIMILARITY_CONFIG,
         dynamic_end_version=DYNAMIC_END_VERSION,
-        dynamic_end_mode=DYNAMIC_END_DEFAULT_MODE,
+        dynamic_end_mode=DYNAMIC_END_CONFIG.mode,
         dynamic_end_config=DYNAMIC_END_CONFIG.manifest_config(),
     )
 
@@ -832,6 +832,29 @@ def _record_ocr_observation_result(
                 ocr_health=ocr_health,
                 identity_health=(current_candidate_builder is not None),
             )
+            # G3: canonical PositionDecision is the sole authority for final
+            # capture type.  When the pre-classification says position_confirmation
+            # but the decision says changed (effective new content / short_text_protected
+            # with same exact hash), the capture must be promoted to a formal screen.
+            # The same capture must only be saved once — no second build/save.
+            if (
+                capture_type == CaptureType.POSITION_CONFIRMATION
+                and position_decision.position_status == "changed"
+            ):
+                capture_type = CaptureType.FORMAL_SCREEN
+                promoted_screen_index = min(
+                    8,
+                    getattr(dynamic_state, "scan_slot_count", 0) + 1,
+                )
+                record = replace(
+                    record,
+                    capture_type=capture_type,
+                    is_formal_screen=True,
+                    screen_index=promoted_screen_index,
+                )
+                canonical_record = record
+                is_formal_screen = True
+                screen_index = promoted_screen_index
             if capture_type == CaptureType.POSITION_CONFIRMATION:
                 prediction_reason = (
                     "scroll_bottom_candidate"

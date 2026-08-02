@@ -949,8 +949,8 @@ class OcrRunReaderTests(unittest.TestCase):
             first_predicted_end_reason="possible_scroll_bottom",
             prediction_would_miss_content=None,
             prediction_would_miss_rule_match=None,
-            prediction_observation_complete=None,
-            prediction_evidence_complete=None,
+            prediction_observation_complete=True,
+            prediction_evidence_complete=True,
         )
         source_before = candidate.to_json()
 
@@ -1088,6 +1088,276 @@ class OcrRunReaderTests(unittest.TestCase):
         self.assertNotIn(private_text, str(replay))
         self.assertNotIn("13800138000", str(replay))
         self.assertNotIn("secret@example.com", str(replay))
+
+    # ── R07-IMPL-001: Replay rule completion only from rule_confirmation ──
+
+    def test_impl001_first_pass_rule_hit_is_not_confirmed_completion(self):
+        """Only rule_confirmation + legacy_match=True is a completed rule."""
+        first = replace(
+            self.make_screen("candidate-r07", "001-1"),
+            screen_index=1,
+            position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        formal_hit = replace(
+            self.make_screen("candidate-r07", "001-2"),
+            screen_index=2,
+            capture_type=CaptureType.FORMAL_SCREEN,
+            is_formal_screen=True,
+            position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        object.__setattr__(formal_hit, "legacy_match", True)
+        confirmation_fail = replace(
+            self.make_screen("candidate-r07", "001-3"),
+            screen_index=2,
+            capture_type=CaptureType.RULE_CONFIRMATION,
+            is_formal_screen=False,
+            position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        object.__setattr__(confirmation_fail, "legacy_match", False)
+        candidate = self.make_candidate_for_screens(
+            (first, formal_hit, confirmation_fail),
+            dynamic_end_mode="shadow",
+            dynamic_end_reason=None,
+            first_predicted_end_screen=1,
+            first_predicted_end_reason="possible_scroll_bottom",
+        )
+        replay = replay_dynamic_end(candidate)
+        # G1: formal_screen.legacy_match alone does NOT confirm legacy rule
+        self.assertFalse(replay.legacy_rule_completed)
+        self.assertIsNone(replay.prediction_would_miss_rule_match)
+
+    def test_impl001_confirmed_rule_hit_is_completion(self):
+        first = replace(
+            self.make_screen("candidate-r07", "001-conf-1"),
+            screen_index=1,
+            position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        confirmed = replace(
+            self.make_screen("candidate-r07", "001-conf-2"),
+            screen_index=1,
+            capture_type=CaptureType.RULE_CONFIRMATION,
+            is_formal_screen=False,
+            position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        object.__setattr__(confirmed, "legacy_match", True)
+        candidate = self.make_candidate_for_screens(
+            (first, confirmed),
+            dynamic_end_mode="shadow",
+            dynamic_end_reason=None,
+            first_predicted_end_screen=1,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=False,
+            prediction_evidence_complete=False,
+        )
+        replay = replay_dynamic_end(candidate)
+        self.assertTrue(replay.legacy_rule_completed)
+        self.assertTrue(replay.prediction_would_miss_rule_match)
+
+    def test_impl001_no_first_prediction_no_rule_miss_claim(self):
+        first = self.make_screen("candidate-r07", "001-no-pred")
+        candidate = self.make_candidate_for_screens(
+            (first,),
+            dynamic_end_mode="shadow",
+            dynamic_end_reason=None,
+            first_predicted_end_screen=None,
+            first_predicted_end_reason=None,
+        )
+        replay = replay_dynamic_end(candidate)
+        self.assertFalse(replay.legacy_rule_completed)
+        self.assertIsNone(replay.prediction_would_miss_rule_match)
+        self.assertIsNone(replay.prediction_would_miss_content)
+
+    def test_impl001_legacy_schema_no_confirmation_record(self):
+        private = "候选人 13800138011"
+        screen = replace(
+            self.make_screen("candidate-r07", "001-legacy"),
+            raw_text=private,
+            raw_boxes=(replace(
+                self.make_screen("candidate-r07", "001-legacy").raw_boxes[0],
+                raw_text=private,
+            ),),
+        )
+        object.__setattr__(screen, "storage_schema_version", LEGACY_STORAGE_SCHEMA_VERSION)
+        raw = self.make_candidate(screen).to_dict()
+        raw["storage_schema_version"] = LEGACY_STORAGE_SCHEMA_VERSION
+        raw["screens"][0]["storage_schema_version"] = LEGACY_STORAGE_SCHEMA_VERSION
+        legacy = CandidateOcrDocument.from_dict(raw)
+        replay = replay_dynamic_end(legacy)
+        self.assertFalse(replay.legacy_rule_completed)
+        self.assertTrue(replay.insufficient_evidence)
+
+    def test_impl001_source_object_is_not_mutated(self):
+        first = replace(
+            self.make_screen("candidate-r07", "001-mut-1"),
+            screen_index=1,
+            position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first,),
+            dynamic_end_mode="shadow",
+            dynamic_end_reason=None,
+            first_predicted_end_screen=1,
+            first_predicted_end_reason="possible_scroll_bottom",
+        )
+        before = candidate.to_json()
+        replay_dynamic_end(candidate)
+        self.assertEqual(candidate.to_json(), before)
+
+    # ── R07-IMPL-002: Replay evidence completeness gate ──
+
+    def test_impl002_incomplete_evidence_is_insufficient(self):
+        first = replace(
+            self.make_screen("candidate-r07", "002-1"),
+            screen_index=1,
+            position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        second = replace(
+            self.make_screen("candidate-r07", "002-2"),
+            screen_index=2,
+            position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first, second),
+            dynamic_end_mode="shadow",
+            dynamic_end_reason=None,
+            first_predicted_end_screen=2,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=False,
+            prediction_evidence_complete=False,
+        )
+        replay = replay_dynamic_end(candidate)
+        self.assertEqual(replay.offline_bottom_status, "insufficient_evidence")
+        self.assertTrue(replay.insufficient_evidence)
+
+    def test_impl002_observation_false_evidence_true_is_insufficient(self):
+        first = replace(
+            self.make_screen("candidate-r07", "002-obs1"),
+            screen_index=1, position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        second = replace(
+            self.make_screen("candidate-r07", "002-obs2"),
+            screen_index=2, position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first, second),
+            first_predicted_end_screen=2,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=False,
+            prediction_evidence_complete=True,
+        )
+        replay = replay_dynamic_end(candidate)
+        self.assertEqual(replay.offline_bottom_status, "insufficient_evidence")
+        self.assertTrue(replay.insufficient_evidence)
+
+    def test_impl002_observation_true_evidence_false_is_insufficient(self):
+        first = replace(
+            self.make_screen("candidate-r07", "002-oe1"),
+            screen_index=1, position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        second = replace(
+            self.make_screen("candidate-r07", "002-oe2"),
+            screen_index=2, position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first, second),
+            first_predicted_end_screen=2,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=True,
+            prediction_evidence_complete=False,
+        )
+        replay = replay_dynamic_end(candidate)
+        self.assertEqual(replay.offline_bottom_status, "insufficient_evidence")
+        self.assertTrue(replay.insufficient_evidence)
+
+    def test_impl002_both_complete_true_is_possible(self):
+        first = replace(
+            self.make_screen("candidate-r07", "002-g-1"),
+            screen_index=1, position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        second = replace(
+            self.make_screen("candidate-r07", "002-g-2"),
+            screen_index=2, position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first, second),
+            first_predicted_end_screen=2,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=True,
+            prediction_evidence_complete=True,
+        )
+        replay = replay_dynamic_end(candidate)
+        self.assertEqual(replay.offline_bottom_status, "possible_scroll_bottom")
+        self.assertFalse(replay.insufficient_evidence)
+
+    def test_impl002_null_completeness_old_schema_is_insufficient(self):
+        first = replace(
+            self.make_screen("candidate-r07", "002-old-1"),
+            screen_index=1, position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first,),
+            first_predicted_end_screen=1,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=None,
+            prediction_evidence_complete=None,
+        )
+        replay = replay_dynamic_end(candidate)
+        self.assertEqual(replay.offline_bottom_status, "insufficient_evidence")
+        self.assertTrue(replay.insufficient_evidence)
+
+    def test_impl002_store_failure_no_abort_is_insufficient(self):
+        first = replace(
+            self.make_screen("candidate-r07", "002-sf-1"),
+            screen_index=1, position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        second = replace(
+            self.make_screen("candidate-r07", "002-sf-2"),
+            screen_index=2, position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first, second),
+            first_predicted_end_screen=2,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=False,
+            prediction_evidence_complete=False,
+        )
+        replay = replay_dynamic_end(candidate)
+        self.assertEqual(replay.offline_bottom_status, "insufficient_evidence")
+        self.assertTrue(replay.insufficient_evidence)
+
+    def test_impl002_source_object_not_mutated(self):
+        first = replace(
+            self.make_screen("candidate-r07", "002-mut-1"),
+            screen_index=1, position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first,),
+            first_predicted_end_screen=2,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=False,
+            prediction_evidence_complete=False,
+        )
+        before = candidate.to_json()
+        replay_dynamic_end(candidate)
+        self.assertEqual(candidate.to_json(), before)
 
 
 if __name__ == "__main__":

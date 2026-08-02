@@ -1276,7 +1276,12 @@ class OCRKeywordDetector:
         self,
         observation: ScanObservation,
     ) -> Tuple[str, bool, Optional[int]]:
-        """Route exact-different confirmation evidence into its promoted formal slot."""
+        """Route exact-different confirmation evidence into its promoted formal slot.
+
+        This is a best-guess pre-classification used before the canonical
+        ``PositionDecision`` is available.  The final decision is resolved in
+        ``_final_confirmation_capture_type`` after the callback returns.
+        """
 
         fingerprint = observation.fingerprint
         current_hash = getattr(fingerprint, "exact_hash", None)
@@ -1290,6 +1295,30 @@ class OCRKeywordDetector:
             bind_fingerprint_screen_index(observation, slot)
             return "formal_screen", True, slot
         return "position_confirmation", False, None
+
+    @staticmethod
+    def _final_confirmation_capture_type(
+        decision: Optional[PositionDecision],
+        pre_capture_type: str,
+        pre_is_formal: bool,
+        pre_screen_index: Optional[int],
+        state: DynamicEndState,
+    ) -> Tuple[str, bool, Optional[int]]:
+        """Resolve the authoritative capture type using the canonical PositionDecision.
+
+        When the pre-classification says ``position_confirmation`` but the
+        canonical decision says ``changed`` (e.g. due to effective new content
+        or short_text_protected), the capture must be promoted to a formal
+        screen.  The same capture must only be saved once.
+        """
+        if (
+            pre_capture_type == "position_confirmation"
+            and decision is not None
+            and decision.position_status == "changed"
+        ):
+            slot = min(8, state.scan_slot_count + 1)
+            return "formal_screen", True, slot
+        return pre_capture_type, pre_is_formal, pre_screen_index
 
     def _attempt_position_confirmation(
         self,
@@ -1357,13 +1386,27 @@ class OCRKeywordDetector:
         except Exception:
             return PositionConfirmationResult(True, False, "ocr_failed"), None
         observations.append(confirmation)
-        capture_type, is_formal_screen, screen_index = (
+        pre_capture_type, pre_is_formal, pre_screen_index = (
             self._position_confirmation_capture_type(confirmation)
         )
         callback_result = self._notify_observation(
-            confirmation, capture_type, is_formal_screen, screen_index,
+            confirmation, pre_capture_type, pre_is_formal, pre_screen_index,
         )
         self.last_observation_result = callback_result
+        # G3: The canonical PositionDecision is the sole authority for the
+        # final capture type.  When the pre-classification says
+        # position_confirmation but the decision says changed (e.g. due to
+        # effective new content / short_text_protected), the capture must be
+        # promoted to a formal screen.  The same capture must only be saved
+        # once — no second OCR, build, R05/R06, or Store.
+        final_decision = getattr(callback_result, "position_decision", None)
+        capture_type, is_formal_screen, screen_index = (
+            self._final_confirmation_capture_type(
+                final_decision,
+                pre_capture_type, pre_is_formal, pre_screen_index,
+                state,
+            )
+        )
         self._update_dynamic_end_state(
             callback_result, is_formal_screen=is_formal_screen,
         )
@@ -1639,6 +1682,18 @@ class OCRKeywordDetector:
                         if recovery.promoted_slot:
                             promoted_slot_to_skip = scan_number + 1
                     continue
+
+                # G5: In safe/full, check Store failure BEFORE entering rule
+                # confirmation.  The frozen priority is: interrupt → Store/tech
+                # failure → confirmed rule → slot limit → bottom → no-new → continue.
+                # off/shadow keep legacy rule-early-stop behaviour unchanged.
+                pre_rule_control = self._safe_full_control_result(
+                    callback_result,
+                    observations,
+                    allow_no_new=False,
+                )
+                if pre_rule_control is not None:
+                    return pre_rule_control
 
                 return self._rule_confirmation_result(
                     first, scan_number, observations,

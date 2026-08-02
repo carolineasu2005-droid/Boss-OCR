@@ -482,14 +482,26 @@ def replay_dynamic_end(candidate: CandidateOcrDocument) -> DynamicEndReplayResul
             and record.screen_index >= candidate.first_predicted_end_screen
         ):
             first_prediction_seen = True
-            if record.legacy_match is True:
+            # G1: Only a saved rule_confirmation with legacy_match=True
+            # represents a confirmed legacy rule completion.  A first-pass
+            # formal_screen.legacy_match is only a candidate hit.
+            if (
+                _replay_enum_value(record.capture_type) == "rule_confirmation"
+                and record.legacy_match is True
+            ):
                 saw_legacy_rule_after_prediction = True
             if _replay_has_effective_new_content(record):
                 saw_content_after_prediction = True
 
+    # G1: legacy_rule_completed is only true when a saved rule_confirmation
+    # with legacy_match=True exists.  formal_screen.legacy_match alone cannot
+    # represent a confirmed completion.
     legacy_rule_completed = any(
-        record.legacy_match is True for record in candidate.screens
+        _replay_enum_value(record.capture_type) == "rule_confirmation"
+        and record.legacy_match is True
+        for record in candidate.screens
     )
+
     source_abort_reason = candidate.abort_reason or candidate.capture_summary.abort_reason
     if source_abort_reason is not None or _replay_enum_value(candidate.capture_status) in (
         "aborted", "interrupted",
@@ -522,11 +534,44 @@ def replay_dynamic_end(candidate: CandidateOcrDocument) -> DynamicEndReplayResul
     elif saw_content_after_prediction:
         content_miss = True
 
+    # G2: Evidence completeness gates.  When persisted completeness fields
+    # are explicitly false, or when any inconsistency exists between the
+    # prediction, the persisted fields, and the abort state, the replay must
+    # output insufficient_evidence rather than treating the evidence as
+    # healthy possible-bottom proof.
     if source_abort_reason is not None:
         content_miss = None
         rule_miss = None
         observation_complete = None
         evidence_complete = None
+
+    # G2: persisted incomplete evidence forces insufficient_evidence
+    persisted_observation_incomplete = (
+        candidate.prediction_observation_complete is False
+        or candidate.prediction_evidence_complete is False
+        or (prediction_screen is not None
+            and observation_complete is False)
+        or (prediction_screen is not None
+            and evidence_complete is False)
+    )
+    # G2: old-schema null completeness is not treated as complete unless all
+    # other signs (including the prediction presence) agree it is healthy.
+    has_explicit_completeness = (
+        candidate.prediction_observation_complete is not None
+        or candidate.prediction_evidence_complete is not None
+    )
+    prediction_exists = prediction_screen is not None
+    completions_both_null = (
+        candidate.prediction_observation_complete is None
+        and candidate.prediction_evidence_complete is None
+    )
+    completeness_is_healthy = (
+        prediction_exists
+        and not persisted_observation_incomplete
+        and observation_complete is not False
+        and evidence_complete is not False
+        and not completions_both_null
+    )
 
     offline_bottom_status = "insufficient_evidence"
     if (
@@ -534,6 +579,7 @@ def replay_dynamic_end(candidate: CandidateOcrDocument) -> DynamicEndReplayResul
         and prediction_reason == "possible_scroll_bottom"
         and first_prediction_seen
         and source_abort_reason is None
+        and completeness_is_healthy
     ):
         offline_bottom_status = "possible_scroll_bottom"
     else:
