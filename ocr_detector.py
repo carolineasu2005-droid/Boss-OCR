@@ -974,11 +974,13 @@ class OCRKeywordDetector:
             and not _record_has_uncertain_evidence(record)
             and not _record_has_effective_new_content(record)
         ):
-            state.consecutive_no_new_count += 1
-            if state.consecutive_no_new_count >= self.dynamic_end_config.no_new_text_threshold:
-                self._set_first_prediction("no_new_text_candidate")
+            if state.mode == "shadow":
+                state.consecutive_no_new_count += 1
+                if state.consecutive_no_new_count >= self.dynamic_end_config.no_new_text_threshold:
+                    self._set_first_prediction("no_new_text_candidate")
             return
-        state.consecutive_no_new_count = 0
+        if state.mode == "shadow":
+            state.consecutive_no_new_count = 0
 
     def _consume_rule_confirmation(self, callback_result: object, confirmed: bool) -> None:
         """Record the legacy early-stop boundary for an already-frozen prediction."""
@@ -1080,6 +1082,134 @@ class OCRKeywordDetector:
             or getattr(decision, "insufficient_evidence", True)
         ):
             return "position_unresolved"
+        return None
+
+    @staticmethod
+    def _critical_callback_failure_reason(callback_result: object) -> Optional[str]:
+        """Classify a saved formal slot before it can support a safe/full end."""
+
+        if callback_result is None:
+            return "position_unresolved"
+        if getattr(callback_result, "saved", False) is not True:
+            return "store_failed"
+        if getattr(callback_result, "load_health", None) is not True:
+            return "load_failed"
+        if getattr(callback_result, "ocr_health", None) is not True:
+            return "ocr_failed"
+        if getattr(callback_result, "identity_health", None) is not True:
+            return "switch_failed"
+        if (
+            getattr(callback_result, "record", None) is None
+            or getattr(callback_result, "position_decision", None) is None
+        ):
+            return "position_unresolved"
+        return None
+
+    @staticmethod
+    def _is_full_no_new_slot(callback_result: object) -> bool:
+        """Accept only one fully healthy, saved changed formal R05/R06 record."""
+
+        if OCRKeywordDetector._critical_callback_failure_reason(callback_result):
+            return False
+        record = getattr(callback_result, "record", None)
+        decision = getattr(callback_result, "position_decision", None)
+        result = _record_value(record, "similarity_result")
+        return (
+            _enum_value(_record_value(record, "capture_type")) == "formal_screen"
+            and _record_value(record, "is_formal_screen") is True
+            and getattr(decision, "position_status", None) == "changed"
+            and _enum_value(_record_value(record, "aggregation_status")) == "completed"
+            and result is not None
+            and _enum_value(getattr(result, "similarity_status", None)) == "completed"
+            and _enum_value(getattr(result, "effective_new_status", None)) == "none"
+            and not _record_has_uncertain_evidence(record)
+            and not _record_has_effective_new_content(record)
+        )
+
+    def _safe_full_control_result(
+        self,
+        callback_result: object,
+        observations: List[ScanObservation],
+        *,
+        allow_no_new: bool,
+        scroll_bottom_confirmed: bool = False,
+        recovery_reason: Optional[str] = None,
+    ) -> Optional[DetectionResult]:
+        """Apply the frozen safe/full priority after one slot's Store result."""
+
+        state = self.dynamic_end_state
+        if state.mode not in ("safe", "full"):
+            return None
+        interrupt_reason = self._interrupt_reason()
+        if interrupt_reason is not None:
+            return DetectionResult(
+                success=True,
+                confirmed_match=False,
+                scans_completed=state.scan_slot_count,
+                observations=observations,
+                interrupt_reason=interrupt_reason,
+                recovery_reason=recovery_reason,
+                **{
+                    key: value
+                    for key, value in self._dynamic_result_fields(
+                        normal_completion=False,
+                    ).items()
+                    if key != "interrupt_reason"
+                },
+            )
+
+        failure_reason = self._critical_callback_failure_reason(callback_result)
+        if failure_reason is not None:
+            return DetectionResult(
+                success=True,
+                confirmed_match=False,
+                scans_completed=state.scan_slot_count,
+                observations=observations,
+                abort_reason=failure_reason,
+                recovery_reason=recovery_reason,
+                **self._dynamic_result_fields(normal_completion=False),
+            )
+
+        if state.scan_slot_count >= min(self.max_scans, 8):
+            return DetectionResult(
+                success=True,
+                confirmed_match=False,
+                scans_completed=state.scan_slot_count,
+                observations=observations,
+                dynamic_end_reason="max_screen_limit",
+                recovery_reason=recovery_reason,
+                **self._dynamic_result_fields(normal_completion=True),
+            )
+
+        if scroll_bottom_confirmed:
+            return DetectionResult(
+                success=True,
+                confirmed_match=False,
+                scans_completed=state.scan_slot_count,
+                observations=observations,
+                dynamic_end_reason="scroll_bottom",
+                scroll_bottom_candidate=True,
+                recovery_reason=recovery_reason,
+                **self._dynamic_result_fields(normal_completion=False),
+            )
+
+        if state.mode == "full" and allow_no_new:
+            if self._is_full_no_new_slot(callback_result):
+                state.consecutive_no_new_count += 1
+            else:
+                state.consecutive_no_new_count = 0
+            if state.consecutive_no_new_count >= self.dynamic_end_config.no_new_text_threshold:
+                return DetectionResult(
+                    success=True,
+                    confirmed_match=False,
+                    scans_completed=state.scan_slot_count,
+                    observations=observations,
+                    dynamic_end_reason="no_new_text",
+                    recovery_reason=recovery_reason,
+                    **self._dynamic_result_fields(normal_completion=False),
+                )
+        elif state.mode == "full":
+            state.consecutive_no_new_count = 0
         return None
 
     def _recovery_is_allowed(
@@ -1260,7 +1390,12 @@ class OCRKeywordDetector:
         return PositionConfirmationResult(
             True,
             bottom_candidate,
-            "scroll_bottom_candidate" if bottom_candidate else failure_reason,
+            (
+                "scroll_bottom_candidate" if bottom_candidate
+                else "position_changed" if is_formal_screen
+                and failure_reason == "position_unresolved"
+                else failure_reason
+            ),
             record=getattr(callback_result, "record", None),
             saved=getattr(callback_result, "saved", False) is True,
             position_decision=getattr(callback_result, "position_decision", None),
@@ -1440,6 +1575,13 @@ class OCRKeywordDetector:
                         first.matched_keyword,
                     )
                 if first.matched_rule is None:
+                    control_result = self._safe_full_control_result(
+                        callback_result,
+                        observations,
+                        allow_no_new=True,
+                    )
+                    if control_result is not None:
+                        return control_result
                     if self._recovery_is_allowed(callback_result, scan_number):
                         recovery, rule_result = self._attempt_position_confirmation(
                             rules, observations,
@@ -1455,6 +1597,45 @@ class OCRKeywordDetector:
                                 scroll_bottom_candidate=recovery.bottom_candidate,
                                 recovery_reason=recovery.reason,
                             )
+                        if recovery.reason in (
+                            "user_interrupted", "runtime_expired",
+                        ):
+                            return DetectionResult(
+                                success=True,
+                                confirmed_match=False,
+                                scans_completed=self.dynamic_end_state.scan_slot_count,
+                                observations=observations,
+                                interrupt_reason=recovery.reason,
+                                recovery_reason=recovery.reason,
+                                **{
+                                    key: value
+                                    for key, value in self._dynamic_result_fields(
+                                        normal_completion=False,
+                                    ).items()
+                                    if key != "interrupt_reason"
+                                },
+                            )
+                        if recovery.reason not in (
+                            None, "scroll_bottom_candidate", "position_changed",
+                        ):
+                            return DetectionResult(
+                                success=True,
+                                confirmed_match=False,
+                                scans_completed=self.dynamic_end_state.scan_slot_count,
+                                observations=observations,
+                                abort_reason=recovery.reason,
+                                recovery_reason=recovery.reason,
+                                **self._dynamic_result_fields(normal_completion=False),
+                            )
+                        recovery_control = self._safe_full_control_result(
+                            self.last_observation_result,
+                            observations,
+                            allow_no_new=recovery.promoted_slot,
+                            scroll_bottom_confirmed=recovery.bottom_candidate,
+                            recovery_reason=recovery.reason,
+                        )
+                        if recovery_control is not None:
+                            return recovery_control
                         if recovery.promoted_slot:
                             promoted_slot_to_skip = scan_number + 1
                     continue
@@ -1482,6 +1663,25 @@ class OCRKeywordDetector:
             )
         except Exception as exc:
             self._shadow_prediction.technical_failure = True
+            interrupt_reason = self._interrupt_reason()
+            if (
+                self.dynamic_end_state.mode in ("safe", "full")
+                and interrupt_reason is not None
+            ):
+                return DetectionResult(
+                    success=True,
+                    confirmed_match=False,
+                    scans_completed=self.dynamic_end_state.scan_slot_count,
+                    observations=observations,
+                    interrupt_reason=interrupt_reason,
+                    **{
+                        key: value
+                        for key, value in self._dynamic_result_fields(
+                            normal_completion=False,
+                        ).items()
+                        if key != "interrupt_reason"
+                    },
+                )
             logger.error(
                 "OCR keyword detection failed error_type=%s",
                 type(exc).__name__,

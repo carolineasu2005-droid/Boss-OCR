@@ -434,20 +434,20 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
         next_candidate.assert_not_called()
         refresh.assert_not_called()
 
-    def test_safe_first_same_confirms_once_without_early_end(self):
+    def test_safe_first_same_returns_confirmed_bottom_once(self):
         same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2
         store, capture, scroll, wait, restore, detector, result = (
             self._run_recovery_detector(
-                mode="safe", texts=(same_text,) * 4, max_scans=3,
+                mode="safe", texts=(same_text,) * 3, max_scans=3,
             )
         )
 
         self.assertFalse(result.confirmed_match)
-        self.assertIsNone(result.dynamic_end_reason)
+        self.assertEqual(result.dynamic_end_reason, "scroll_bottom")
         self.assertTrue(result.scroll_bottom_candidate)
-        self.assertEqual(capture.calls, 4)
-        self.assertEqual(scroll.call_count, 3)  # 2 normal + 1 retry
-        self.assertEqual(wait.call_count, 3)  # 2 normal settle + confirmation settle
+        self.assertEqual(capture.calls, 3)
+        self.assertEqual(scroll.call_count, 2)  # 1 normal + 1 retry
+        self.assertEqual(wait.call_count, 2)  # normal settle + confirmation settle
         restore.assert_called_once()
         self.assertEqual(
             [record.capture_type for record in store.screens],
@@ -455,21 +455,20 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
                 CaptureType.FORMAL_SCREEN,
                 CaptureType.FORMAL_SCREEN,
                 CaptureType.POSITION_CONFIRMATION,
-                CaptureType.FORMAL_SCREEN,
             ],
         )
         self.assertTrue(store.screens[2].is_position_confirmation)
         self.assertEqual(store.screens[2].position_status, "same")
-        self.assertEqual(
-            store.screens[3].prediction_reason,
-            "insufficient_evidence_after_recovery",
-        )
-        self.assertEqual(detector.dynamic_end_state.scan_slot_count, 3)
+        self.assertEqual(detector.dynamic_end_state.scan_slot_count, 2)
         self.assertEqual(detector.dynamic_end_state.unique_position_count, 1)
-        self.assertEqual(detector.dynamic_end_state.ocr_attempt_count, 4)
-        self.assertEqual(detector.dynamic_end_state.normal_scroll_count, 2)
+        self.assertEqual(detector.dynamic_end_state.ocr_attempt_count, 3)
+        self.assertEqual(detector.dynamic_end_state.normal_scroll_count, 1)
         self.assertEqual(detector.dynamic_end_state.focus_restore_count, 1)
         self.assertEqual(detector.dynamic_end_state.scroll_retry_count, 1)
+        self.assertEqual(
+            simple_brush.candidate_capture_status(result),
+            (CaptureStatus.COMPLETED_WITH_LIMIT, "scroll_bottom"),
+        )
 
     def test_confirmation_store_failure_is_not_a_bottom_candidate_or_retry(self):
         same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2
@@ -494,12 +493,13 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(store.save_screen.call_count, 4)
-        self.assertEqual(capture.calls, 4)
-        self.assertEqual(scroll.call_count, 3)
-        self.assertEqual(wait.call_count, 3)
+        self.assertEqual(store.save_screen.call_count, 3)
+        self.assertEqual(capture.calls, 3)
+        self.assertEqual(scroll.call_count, 2)
+        self.assertEqual(wait.call_count, 2)
         restore.assert_called_once()
         self.assertFalse(result.scroll_bottom_candidate)
+        self.assertEqual(result.abort_reason, "store_failed")
         self.assertEqual(result.recovery_reason, "store_failed")
         self.assertEqual(detector.dynamic_end_state.scroll_retry_count, 1)
 
@@ -538,7 +538,7 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
             "第{0}段不同且足够长的内容用于保持加载健康".format(index) * 2
             for index in range(1, 8)
         )
-        eighth_store, eighth_capture, eighth_scroll, eighth_wait, eighth_restore, eighth_detector, _ = (
+        eighth_store, eighth_capture, eighth_scroll, eighth_wait, eighth_restore, eighth_detector, eighth_result = (
             self._run_recovery_detector(
                 mode="safe", texts=values + (values[-1],), max_scans=8,
             )
@@ -551,6 +551,11 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
         self.assertEqual(eighth_detector.dynamic_end_state.scroll_retry_count, 0)
         self.assertEqual(eighth_detector.dynamic_end_state.scan_slot_count, 8)
         self.assertEqual(eighth_store.screens[-1].position_status, "same")
+        self.assertEqual(eighth_result.dynamic_end_reason, "max_screen_limit")
+        self.assertEqual(
+            simple_brush.candidate_capture_status(eighth_result),
+            (CaptureStatus.COMPLETED_WITH_LIMIT, "max_screen_limit"),
+        )
 
     def test_normalizer_failure_keeps_raw_screen_and_does_not_add_page_calls(self):
         store = FakeStore()

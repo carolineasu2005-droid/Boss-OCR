@@ -258,26 +258,32 @@ class FirstSameRecoveryFailureTests(unittest.TestCase):
             callback=self._callback_with_confirmation(),
             interrupt_reason_provider=lambda: next(interrupt_calls, "user_interrupted"),
         )
-        self.assertEqual(detector.detect(single_rule("absent")).recovery_reason, "user_interrupted")
+        result = detector.detect(single_rule("absent"))
+        self.assertEqual(result.interrupt_reason, "user_interrupted")
+        self.assertIsNone(result.dynamic_end_reason)
 
         runtime_calls = iter((None, "runtime_expired"))
         detector = self._detector(
             callback=self._callback_with_confirmation(),
             interrupt_reason_provider=lambda: next(runtime_calls, "runtime_expired"),
         )
-        self.assertEqual(detector.detect(single_rule("absent")).recovery_reason, "runtime_expired")
+        result = detector.detect(single_rule("absent"))
+        self.assertEqual(result.interrupt_reason, "runtime_expired")
+        self.assertIsNone(result.dynamic_end_reason)
 
 
 class ShadowPredictionTests(unittest.TestCase):
     @staticmethod
-    def _record(index, *, effective_new=False, protected_short=False, completed_evidence=True):
+    def _record(index, *, effective_new=False, protected_short=False,
+                possible=False, completed_evidence=True):
         result = None
         aggregation_status = "not_attempted"
         if completed_evidence:
             aggregation_status = "completed"
             result = SimpleNamespace(
-                similarity_status="completed",
+                similarity_status="partial" if possible else "completed",
                 effective_new_status=(
+                    "possible" if possible else
                     "present" if (effective_new or protected_short) else "none"
                 ),
                 has_effective_new_text=effective_new,
@@ -300,6 +306,8 @@ class ShadowPredictionTests(unittest.TestCase):
             aggregation_warning_codes=(),
             has_effective_new_text=effective_new,
             similarity_result=result,
+            capture_type="formal_screen",
+            is_formal_screen=True,
         )
 
     def _run(
@@ -308,6 +316,7 @@ class ShadowPredictionTests(unittest.TestCase):
         *,
         effective_new_at=(),
         protected_short_at=(),
+        possible_at=(),
         completed_evidence=True,
         mode="shadow",
         pages=None,
@@ -333,6 +342,7 @@ class ShadowPredictionTests(unittest.TestCase):
                         index,
                         effective_new=index in effective_new_at,
                         protected_short=index in protected_short_at,
+                        possible=index in possible_at,
                         completed_evidence=completed_evidence,
                     ),
                     saved=index not in saved_at,
@@ -450,6 +460,79 @@ class ShadowPredictionTests(unittest.TestCase):
         self.assertEqual(interrupted[-1].interrupt_reason, "runtime_expired")
         self.assertIsNone(interrupted[-1].prediction_would_miss_content)
         self.assertIsNone(interrupted[-1].prediction_would_miss_rule_match)
+
+
+class SafeFullReturnTests(ShadowPredictionTests):
+    def test_safe_never_ends_for_no_new_but_full_requires_two_slots(self):
+        _capture, _backend, _scroll, _wait, _detector, safe_result = self._run(
+            ("initial", "changed", "changed"), mode="safe",
+        )
+        self.assertEqual(safe_result.dynamic_end_reason, "max_screen_limit")
+        self.assertNotEqual(safe_result.dynamic_end_reason, "no_new_text")
+
+        _capture, _backend, _scroll, _wait, _detector, single_result = self._run(
+            ("initial", "changed", "same"), mode="full",
+        )
+        self.assertEqual(single_result.dynamic_end_reason, "max_screen_limit")
+        self.assertNotEqual(single_result.dynamic_end_reason, "no_new_text")
+
+        _capture, _backend, _scroll, _wait, detector, full_result = self._run(
+            ("initial", "changed", "changed", "changed"), mode="full",
+        )
+        self.assertEqual(full_result.dynamic_end_reason, "no_new_text")
+        self.assertEqual(full_result.scans_completed, 3)
+        self.assertEqual(detector.dynamic_end_state.consecutive_no_new_count, 2)
+
+    def test_full_no_new_resets_for_new_short_possible_uncertain_and_disabled_evidence(self):
+        cases = (
+            ("effective_new", {"effective_new_at": (3,)}),
+            ("protected_short", {"protected_short_at": (3,)}),
+            ("possible", {"possible_at": (3,)}),
+            ("uncertain", {"positions": (
+                "initial", "changed", "uncertain", "changed", "changed", "changed",
+            )}),
+            ("disabled", {"completed_evidence": False}),
+        )
+        for name, values in cases:
+            with self.subTest(name=name):
+                positions = values.pop(
+                    "positions", (
+                        "initial", "changed", "changed", "changed", "changed", "changed",
+                    ),
+                )
+                _capture, _backend, _scroll, _wait, _detector, result = self._run(
+                    positions, mode="full", **values,
+                )
+                if name == "disabled":
+                    self.assertEqual(result.dynamic_end_reason, "max_screen_limit")
+                else:
+                    self.assertEqual(result.dynamic_end_reason, "no_new_text")
+                    self.assertEqual(result.scans_completed, 5)
+
+    def test_full_rule_match_precedes_no_new_and_keeps_null_dynamic_reason(self):
+        _capture, _backend, _scroll, _wait, _detector, result = self._run(
+            ("initial", "changed", "changed"),
+            mode="full",
+            pages=("absent", "MATCH", "MATCH"),
+        )
+        self.assertTrue(result.confirmed_match)
+        self.assertIsNone(result.dynamic_end_reason)
+        self.assertEqual(result.scans_completed, 2)
+
+    def test_safe_full_store_and_interrupt_return_without_a_normal_end(self):
+        _capture, _backend, _scroll, _wait, _detector, store_result = self._run(
+            ("initial", "changed", "changed"), mode="safe", saved_at=(2,),
+        )
+        self.assertEqual(store_result.abort_reason, "store_failed")
+        self.assertIsNone(store_result.dynamic_end_reason)
+
+        _capture, _backend, _scroll, _wait, _detector, interrupt_result = self._run(
+            ("initial", "changed"),
+            mode="full",
+            interrupt_reason_provider=lambda: "user_interrupted",
+        )
+        self.assertEqual(interrupt_result.interrupt_reason, "user_interrupted")
+        self.assertIsNone(interrupt_result.dynamic_end_reason)
 
 
 def render_parameterized_log(call):

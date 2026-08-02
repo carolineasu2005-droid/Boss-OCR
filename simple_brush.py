@@ -923,6 +923,23 @@ def record_detection_observation(
 def candidate_capture_status(detection_result):
     """Classify only the current fixed maximum-screen outcome."""
 
+    if detection_result is not None:
+        interrupt_reason = getattr(detection_result, "interrupt_reason", None)
+        abort_reason = getattr(detection_result, "abort_reason", None)
+        dynamic_end_reason = getattr(
+            detection_result, "dynamic_end_reason", None,
+        )
+        if interrupt_reason in ("user_interrupted", "runtime_expired"):
+            return CaptureStatus.INTERRUPTED, None
+        if isinstance(abort_reason, str) and abort_reason:
+            return CaptureStatus.ABORTED, None
+        if dynamic_end_reason in (
+            "scroll_bottom", "no_new_text", "max_screen_limit",
+        ):
+            return (
+                CaptureStatus.COMPLETED_WITH_LIMIT,
+                dynamic_end_reason,
+            )
     if (
         detection_result is not None
         and not detection_result.confirmed_match
@@ -1001,6 +1018,11 @@ def finalize_current_candidate_recording(
     recorded_observation_ids = {}
     if builder is None:
         return None
+    if abort_reason is None and detection_result is not None:
+        abort_reason = (
+            getattr(detection_result, "abort_reason", None)
+            or getattr(detection_result, "interrupt_reason", None)
+        )
     try:
         document = builder.finalize(
             capture_status,
