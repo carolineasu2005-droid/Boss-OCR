@@ -9,7 +9,7 @@ import platform as platform_module
 import re
 import sys
 import threading
-from typing import Any, Dict, Mapping, Optional, Protocol
+from typing import Any, Dict, Mapping, Optional, Protocol, Tuple
 from uuid import uuid4
 
 from ocr_normalization import (
@@ -131,7 +131,7 @@ class JsonlOcrRecordStore:
         self._closed_call_reported = False
         # A digest gives field-for-field JSONL equivalence without retaining
         # candidate OCR body in memory after the append operation.
-        self._saved_screen_digests: Dict[str, str] = {}
+        self._saved_screen_digests: Dict[Tuple[str, str, str], str] = {}
 
         current = datetime.now().astimezone() if started_at is None else started_at
         started_at_text = timezone_iso(current)
@@ -423,10 +423,56 @@ class JsonlOcrRecordStore:
             )
             if saved:
                 self.manifest.screen_record_count += 1
-                self._saved_screen_digests[record.screen_id] = hashlib.sha256(
-                    json_dumps(record).encode("utf-8")
-                ).hexdigest()
+                key = self._screen_digest_key(record)
+                if key is not None:
+                    self._saved_screen_digests[key] = hashlib.sha256(
+                        json_dumps(record).encode("utf-8")
+                    ).hexdigest()
         return saved
+
+    @staticmethod
+    def _screen_digest_key(
+        record: OcrScreenRecord,
+    ) -> Optional[Tuple[str, str, str]]:
+        """Return the internal digest key only for a concrete screen record."""
+
+        if not isinstance(record, OcrScreenRecord):
+            return None
+        return (
+            record.run_id,
+            record.candidate_record_id,
+            record.screen_id,
+        )
+
+    def _candidate_screen_digest_keys(
+        self,
+        document: CandidateOcrDocument,
+    ) -> Tuple[Tuple[str, str, str], ...]:
+        """Select only cache entries explicitly owned by this store candidate."""
+
+        if (
+            not isinstance(document, CandidateOcrDocument)
+            or document.run_id != self.run_id
+        ):
+            return ()
+        keys = []
+        for screen in document.screens:
+            key = self._screen_digest_key(screen)
+            if key is not None and key[:2] == (
+                self.run_id,
+                document.candidate_record_id,
+            ):
+                keys.append(key)
+        return tuple(keys)
+
+    def _release_candidate_screen_digests(
+        self,
+        keys: Tuple[Tuple[str, str, str], ...],
+    ) -> None:
+        """Idempotently release just this candidate's verified cache entries."""
+
+        for key in set(keys):
+            self._saved_screen_digests.pop(key, None)
 
     def _validate_screen_identity(self, record: OcrScreenRecord) -> None:
         if not isinstance(record, OcrScreenRecord):
@@ -509,6 +555,7 @@ class JsonlOcrRecordStore:
             "record_type": getattr(document, "record_type", None),
         }
         with self._lock:
+            candidate_screen_keys = self._candidate_screen_digest_keys(document)
             try:
                 for screen in document.screens:
                     self._validate_screen_identity(screen)
@@ -550,7 +597,9 @@ class JsonlOcrRecordStore:
                             "candidate similarity identity does not match run manifest"
                         )
                 for screen in document.screens:
-                    expected_digest = self._saved_screen_digests.get(screen.screen_id)
+                    expected_digest = self._saved_screen_digests.get(
+                        self._screen_digest_key(screen)
+                    )
                     actual_digest = hashlib.sha256(
                         json_dumps(screen).encode("utf-8")
                     ).hexdigest()
@@ -561,17 +610,18 @@ class JsonlOcrRecordStore:
             except Exception as exc:
                 self._record_failure("save_candidate", exc, context)
                 return False
-            saved = self._save_record(
-                self.candidates_path,
-                document,
-                "save_candidate",
-                context,
-            )
-            if saved:
-                self.manifest.candidate_record_count += 1
-            for screen in document.screens:
-                self._saved_screen_digests.pop(screen.screen_id, None)
-        return saved
+            else:
+                saved = self._save_record(
+                    self.candidates_path,
+                    document,
+                    "save_candidate",
+                    context,
+                )
+                if saved:
+                    self.manifest.candidate_record_count += 1
+                return saved
+            finally:
+                self._release_candidate_screen_digests(candidate_screen_keys)
 
     def save_error(
         self,
@@ -617,6 +667,9 @@ class JsonlOcrRecordStore:
                 )
                 return False
             finally:
+                # Closing is the terminal Store boundary, including runs with
+                # screens that never reached a candidate document.
+                self._saved_screen_digests.clear()
                 self._enabled = False
             return True
 

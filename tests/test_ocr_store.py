@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import threading
@@ -76,6 +77,183 @@ class JsonlOcrRecordStoreTests(unittest.TestCase):
             screens=tuple(screens),
             capture_summary=summary,
         )
+
+    def make_r06_record_candidate(self, candidate_id, *, screen_count=1):
+        builder = CandidateOcrBuilder(
+            "run-test", 1, candidate_record_id=candidate_id,
+            created_at="2026-07-30T12:00:00+08:00",
+            aggregation_mode="record", similarity_mode="record",
+        )
+        screens = []
+        for index in range(1, screen_count + 1):
+            screen_id = "{0}-screen-{1}".format(candidate_id, index)
+            item = OCRItem(
+                "synthetic {0} C++".format(index), 0.95,
+                ((0, 0), (100, 0), (100, 20), (0, 20)),
+            )
+            normalization = normalize_ocr_text((NormalizationBox(
+                "{0}:box:0".format(screen_id), item.text, item.box, 0,
+                item.confidence,
+            ),))
+            screens.append(builder.build_screen_record(
+                (item,), capture_type=CaptureType.FORMAL_SCREEN,
+                is_formal_screen=True, screen_index=index, screen_id=screen_id,
+                captured_at="2026-07-30T12:00:0{0}+08:00".format(index),
+                normalization=normalization, ocr_min_confidence=0.85,
+            ))
+        return builder.finalize(
+            CaptureStatus.COMPLETED, end_reason="existing_flow_completed",
+        ), tuple(screens)
+
+    def test_validation_failure_releases_record_mode_candidate_digests(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary, aggregation_mode="record", similarity_mode="record",
+            )
+            document, screens = self.make_r06_record_candidate("candidate-failed")
+            self.assertTrue(store.save_screen(screens[0]))
+            mismatched_screen = replace(
+                document.screens[0], captured_at="2026-08-02T10:00:00+08:00",
+            )
+            mismatched_document = replace(document, screens=(mismatched_screen,))
+
+            self.assertFalse(store.save_candidate(mismatched_document))
+            self.assertEqual(store.candidates_path.read_bytes(), b"")
+            self.assertEqual(len(store._saved_screen_digests), 0)
+            store.close()
+
+    def test_success_releases_only_its_candidate_digests_and_keeps_other_candidate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary, aggregation_mode="record", similarity_mode="record",
+            )
+            document_a, screens_a = self.make_r06_record_candidate("candidate-a")
+            document_b, screens_b = self.make_r06_record_candidate("candidate-b")
+            for screen in screens_a + screens_b:
+                self.assertTrue(store.save_screen(screen))
+
+            self.assertTrue(store.save_candidate(document_a))
+            self.assertEqual(
+                set(store._saved_screen_digests),
+                {store._screen_digest_key(screen) for screen in screens_b},
+            )
+            self.assertTrue(store.save_candidate(document_b))
+            self.assertEqual(store._saved_screen_digests, {})
+            self.assertEqual(
+                len(store.candidates_path.read_text(encoding="utf-8").splitlines()),
+                2,
+            )
+            store.close()
+
+    def test_candidate_append_failure_releases_digests_and_next_candidate_can_save(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary, aggregation_mode="record", similarity_mode="record",
+            )
+            failed_document, failed_screens = self.make_r06_record_candidate("candidate-append-failed")
+            self.assertTrue(store.save_screen(failed_screens[0]))
+            original_append = store._append_line
+
+            def fail_candidate_append(path, value):
+                if path == store.candidates_path:
+                    raise PermissionError("synthetic append failure")
+                return original_append(path, value)
+
+            with patch.object(store, "_append_line", side_effect=fail_candidate_append):
+                self.assertFalse(store.save_candidate(failed_document))
+            self.assertEqual(store.candidates_path.read_bytes(), b"")
+            self.assertEqual(store._saved_screen_digests, {})
+            self.assertTrue(store.screens_path.read_bytes())
+
+            next_document, next_screens = self.make_r06_record_candidate("candidate-after-append-failure")
+            self.assertTrue(store.save_screen(next_screens[0]))
+            self.assertTrue(store.save_candidate(next_document))
+            self.assertEqual(store._saved_screen_digests, {})
+            store.close()
+
+    def test_one_hundred_validation_failures_do_not_accumulate_digest_entries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary,
+                aggregation_mode="record",
+                similarity_mode="record",
+                consecutive_failure_limit=101,
+            )
+            for index in range(100):
+                document, screens = self.make_r06_record_candidate(
+                    "candidate-failure-{0}".format(index),
+                )
+                self.assertTrue(store.save_screen(screens[0]))
+                mismatched = replace(
+                    document.screens[0],
+                    captured_at="2026-08-02T10:{0:02d}:00+08:00".format(index % 60),
+                )
+                self.assertFalse(store.save_candidate(
+                    replace(document, screens=(mismatched,)),
+                ))
+                self.assertEqual(store._saved_screen_digests, {})
+            self.assertTrue(store.enabled)
+            self.assertEqual(store.candidates_path.read_bytes(), b"")
+            store.close()
+
+    def test_validation_failure_releases_only_failing_candidate_and_eight_screen_order_is_digest_safe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary, aggregation_mode="record", similarity_mode="record",
+            )
+            document_a, screens_a = self.make_r06_record_candidate("candidate-a-fail")
+            document_b, screens_b = self.make_r06_record_candidate(
+                "candidate-b-eight", screen_count=8,
+            )
+            for screen in screens_a + screens_b:
+                self.assertTrue(store.save_screen(screen))
+
+            mismatched_a = replace(
+                document_a.screens[0], captured_at="2026-08-02T10:00:00+08:00",
+            )
+            self.assertFalse(store.save_candidate(
+                replace(document_a, screens=(mismatched_a,)),
+            ))
+            self.assertEqual(
+                set(store._saved_screen_digests),
+                {store._screen_digest_key(screen) for screen in screens_b},
+            )
+
+            self.assertTrue(store.save_candidate(
+                replace(document_b, screens=tuple(reversed(document_b.screens))),
+            ))
+            self.assertEqual(store._saved_screen_digests, {})
+            store.close()
+
+    def test_missing_or_duplicate_digest_validation_failure_cleanup_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(temporary)
+            first = self.make_screen("duplicate")
+            second = replace(self.make_screen("second"), screen_id=first.screen_id)
+            document = self.make_document((first, second))
+            self.assertTrue(store.save_screen(first))
+
+            self.assertFalse(store.save_candidate(document))
+            self.assertEqual(store._saved_screen_digests, {})
+            keys = store._candidate_screen_digest_keys(document)
+            store._release_candidate_screen_digests(keys)
+            store._release_candidate_screen_digests(keys)
+            self.assertEqual(store._saved_screen_digests, {})
+            self.assertTrue(store.close())
+
+    def test_close_releases_unfinalized_screen_digest_cache_idempotently(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self.make_store(
+                temporary, aggregation_mode="record", similarity_mode="record",
+            )
+            _, screens = self.make_r06_record_candidate("candidate-unfinalized")
+            self.assertTrue(store.save_screen(screens[0]))
+            self.assertEqual(len(store._saved_screen_digests), 1)
+
+            self.assertTrue(store.close())
+            self.assertEqual(store._saved_screen_digests, {})
+            self.assertTrue(store.close())
+            self.assertEqual(store._saved_screen_digests, {})
 
     def test_creates_unique_run_directory_and_fixed_file_names(self):
         with tempfile.TemporaryDirectory() as temporary:
