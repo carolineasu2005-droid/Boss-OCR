@@ -1,154 +1,199 @@
-# R06 OCR 页面相似度与有效新增量 — Change 7 独立最终验收
+# R06 OCR Page Similarity / Effective-New — Change 7 Independent Final Acceptance
 
-## 1. R06 automated acceptance
+Date: 2026-08-02
+Scope: independent acceptance rerun after Store Screen-Digest Lifecycle
+Corrective. This is not a corrective implementation session.
+
+## 1. Decision
 
 **R06 automated final acceptance: BLOCKED.**
 
-本轮从 corrective 后的提交重新执行了回归、三项 benchmark、编译、依赖
-检查、R06 fail-open 注入及 Store 生命周期审计。最后一项确认了新的生产
-缺陷；按 Change 7 停止条件，本报告不实施修复，也不作 PASS 宣告。
+The rerun found a new production Store lifecycle defect during the explicitly
+required run/candidate/embedded-screen identity-mismatch audit. Per the Change
+7 stop rule, no production code was changed and the remainder of the execution
+matrix was not run after this finding. This report supersedes the prior blocked
+report only as the current acceptance record; it does not turn any prior status
+into PASS.
 
-## 2. Git 基线与范围
+## 2. Git baseline and scope gate
 
-- branch: `main...origin/main [ahead 7]`
-- HEAD: `a9674d847ff3bc58cd18d59a7bee15c1a63e44e3`
-  (`fix(ocr): fail open on R06 summary finalization`)
-- R05 implementation: `f02209c`; R05 stability corrective: `ac3d7d4`.
-- R05 waiver: `c5ac8dc`（已 Git 跟踪）。
-- R06 Changes 2--5: `0e0deca`; Change 6: `ce33f34`; summary corrective:
-  `406f315` / `a9674d8`。
-- 初始无 tracked diff，`git diff --check` 通过。既有未跟踪文件为
-  `README.md`、`docs/project-review.zip`、`venv-packages-before-reinstall.txt`；
-  均未修改，后两者未读取。
-
-本验收未修改生产代码、Schema、配置、算法、阈值、默认模式、依赖、构建、
-workflow 或真实数据。仅重写本验收报告。
-
-## 3. R05 prerequisite 与生产状态
-
-| 项目 | 状态 |
+| Item | Value |
 | --- | --- |
-| R05 formal final Acceptance | **BLOCKED**；历史严格门槛仍为 `8x64_unique_pure p95=22.0040 ms`，gate 20 ms。 |
-| R05 prerequisite | **Satisfied through maintainer waiver**，仅限 synthetic R06 集成前置。 |
-| R05/R06 默认 | 均为 `disabled`。 |
-| Production activation | **NOT APPROVED**。 |
+| Branch | `main...origin/main [ahead 9]` |
+| HEAD | `4325b1f4c128c66db60b736362ec3aff7868d4fb` |
+| Current commit | `4325b1f fix(ocr): release screen digests on store failure` |
+| R05 implementation | `f02209c` |
+| R05 waiver | `c5ac8dc`, Git tracked |
+| R06 Changes 2--5 | `0e0deca` |
+| R06 Change 6 | `ce33f34` |
+| Summary-finalize corrective | `406f315` / `a9674d8` |
+| Previous blocked Change 7 baseline | `95b1ffd` |
 
-本报告不将 R05 记为 formal PASS，也不声称真实页面或生产 record 已验证。
+`git diff --stat` and `git diff --check` were clean at the start. No tracked
+worktree modification existed. Existing untracked `README.md`,
+`docs/project-review.zip`, and `venv-packages-before-reinstall.txt` were left
+untouched. The acceptance itself changed only this report; no production code,
+schema, configuration, threshold, dependency, workflow, or test was edited.
 
-## 4. 已修复的 summary-finalize corrective 复验
+## 3. R05 prerequisite and activation status
 
-`a9674d8` 的 Builder 外层 `try/finally`、纯 count fallback 和固定脱敏日志
-均经代码审计和合成注入复验：
+| Item | Status |
+| --- | --- |
+| R05 formal final Acceptance | **BLOCKED**; historical strict tail was `8x64_unique_pure p95 = 22.0040 ms`, gate 20 ms. |
+| R05 prerequisite | **Satisfied through maintainer waiver**. |
+| R06 automated acceptance | **BLOCKED**. |
+| R05/R06 production defaults | `disabled`. |
+| Production activation | **NOT APPROVED**. |
+| R07 | **Not released**. |
 
-- `recompute_similarity_summary()` 异常不再传播；primary 函数只调用一次。
-- fallback 与正常 `recompute_similarity_summary(document.screens)` 逐字段相等。
-- R03/R04/R05 投影及每个 screen 的 `similarity_result` 保持不变。
-- 成功、summary 异常、及 `CandidateOcrDocument` 构造异常后，screens、R05
-  aggregator、R06 evaluator 均释放；构造异常仍按既有合同传播。
-- A 候选人 summary 注入异常后，真实主循环的合成两候选人路径仍处理 B：
-  `views=[0,1]`、保存两个 sequence `1,2`、返回码 0。
-- 日志是固定、无异常正文的
-  `event=r06_candidate_summary_failed warning_code=evaluation_failed`。该事件是
-  candidate-level operational log，不写入 screen result；候选人持久化 summary
-  仍是 screen-result-only 纯重算，未错误计入 `evaluation_failed`。
+This report does not state that R05 formal Acceptance passed, that a real page
+was verified, or that record mode is enabled.
 
-## 5. 新生产缺陷：Store digest 验证失败不释放
+## 4. Blocking Store identity-mismatch reproduction
 
-`JsonlOcrRecordStore.save_candidate()` 在 digest 验证失败时（
-`ocr_store.py:559`）由 `except` 直接 `return False`（:561），而 digest 的
-释放循环只位于之后的成功验证路径（:573）。因此候选人内嵌 screen 与已写
-`screens.jsonl` 不一致时，已缓存的 screen digest 永久保留在 Store 中。
+The Store corrective changed cache keys to
+`(run_id, candidate_record_id, screen_id)` and released keys inferred from
+the candidate document's embedded screens. That succeeds for normal,
+digest-mismatch, and append-failure paths, but it leaves an ownership hole when
+the document is for this Store's candidate and its embedded screen carries a
+different candidate identity.
 
-最小合成复现使用临时目录：先保存合法 record-mode screen，再只更改 candidate
-内嵌 screen 的 `captured_at`，使其仍是合法 screen 但 JSON digest 不同，然后
-调用 `save_candidate()`。结果为：
+Synthetic `TemporaryDirectory` reproduction:
+
+1. Construct a valid record-mode candidate A and save A's screen.
+2. Preserve document run ID and candidate ID as A, but replace only the
+   embedded screen's `candidate_record_id` with B.
+3. Call `save_candidate()`.
+
+Observed result:
 
 ```text
 screen_saved=True
 candidate_saved=False
-digests_after_validation_failure=1
-retained_ids=('audit-store-screen',)
+digests_after_identity_failure=1
+retained_keys=(('run-test', 'candidate-a', 'candidate-a-screen-1'),)
+candidate_lines=0
 ```
 
-这违反 TID/Change 7 的 Store digest “保留、验证后立即释放”生命周期，并会在
-持续发生 candidate validation failure 时按 screen 数累积内存。该失败没有写入
-candidate JSONL，但 Store 对象仍保留该 digest；R06 自动验收因此 BLOCKED。
+The candidate correctly fails strict JSONL identity/digest validation and does
+not write a candidate line. It also does not delete B's cache. However,
+`_candidate_screen_digest_keys()` returns no A key because it derives the
+cleanup keys from the forged embedded screen; the already cached A key is left
+in `_saved_screen_digests`. Repeating this boundary failure for distinct
+candidates can grow the mapping without bound.
 
-## 6. 设计边界、Schema、reference
+This violates the required behavior for mismatched `run_id`,
+`candidate_record_id`, or embedded-screen identity: do not delete another
+candidate's cache **and** do not create unbounded retained entries. It is a
+production defect in `JsonlOcrRecordStore.save_candidate()` lifecycle cleanup.
 
-在停止前的只读审计确认：R03 persisted exact hash 仍是唯一 exact 权威；R06
-没有第二 normalizer、R05 diff 或 screen model；nested `similarity_result` 是
-权威，旧顶层仅兼容投影；reference 按 run/candidate/index/显式 link 解析，
-不依赖 JSONL 或容器顺序。Schema 1.0--1.3、additive field、identity、null/false/0、
-projection 和 summary 会计的既有模型/Replay 回归均通过。
+## 5. Required independent Corrective
 
-## 7. 主相似度、SimHash、accounting、effective-new 与 class
+Open a new narrow Corrective. It must preserve strict digest/JSONL validation,
+the existing `False` result, and no candidate write, while releasing only
+unambiguously Store-owned keys for the terminal candidate invocation. It must
+test document/run/candidate/embedded-screen identity disagreement in addition
+to normal success, digest validation failure, append failure, 100 repeated
+failures, A/B isolation, one/eight screens, out-of-order screens, missing and
+duplicate IDs, and idempotent `close()`.
 
-已审计/回归的实现仍使用 `(2,3,4)` multiset Dice 和 0.20/0.30/0.50 可用权重
-归一化；64-bit SHA-256 前 8 bytes big-endian SimHash；100001 在 Counter 前拒绝；
-无 Python `hash()`。R05 三分仍是 count 权威，三个 ratio 同分母，uncertain
-保守，split/merge 仍由 R05 独占且 r06-v1 不输出 `split_merge_artifact`。短文本
-保护、无 UI 文案黑名单、及中性 class 优先级均由现有 synthetic 回归覆盖。
+The corrective must prove that a forged A document cannot remove B's key and
+that A's own cached keys cannot accumulate. It must not solve the issue with a
+global cache clear, relaxed JSONL comparison, changed persistence format, or
+production-record activation.
 
-## 8. Builder、Store/JSONL、Replay、Sidecar
+## 6. Design and schema audit status
 
-Builder 的 R05 后单次 evaluator 接入、normal summary 纯重算、screen/candidate
-JSON 等价和 manifest identity 均在目标 578 项及全量 681 项回归中通过。Replay
-1.3/disabled/legacy 及 strict/tolerant、Sidecar exclusive create/排序/override/
-source 不改写的既有 synthetic 回归通过。
+Before the blocker was found, source inspection reconfirmed the following
+implementation boundaries: R03 persisted exact hashes are read rather than
+recomputed; R06 uses the existing R04 comparison text and R05 projections;
+`similarity_result` is the nested screen authority with top-level compatibility
+projection; candidate summary is recomputed from screen results; and the R06
+default is `disabled`. Static field-use search found R06 fields in evaluator,
+Builder, Store, Replay, Sidecar, and record projection paths, not in scrolling,
+stopping, candidate switching, favorite/forward, or rule-match decisions.
 
-额外注入证明 reference、n-gram、SimHash、accounting、effective-new 任一异常均
-只调用一次并投影固定 `evaluation_failed`，保留 R05 `completed`，finalize 后释放
-上下文。Replay 注入严格模式返回脱敏 `OcrReplayError`，tolerant 返回结构化
-`RuntimeError` issue；Sidecar tolerant 只写 manifest 行且 source run hash 不变。
-但 Store validation-failure digest release 如第 5 节失败，不能通过本节验收。
+Schema 1.0--1.3, additive-field, invalid-enum/warning, null/false/zero,
+Unicode, identity, nested/top-level, and manifest/recoverability coverage is
+present in the committed record/replay tests. This current acceptance does not
+mark those suites passed because the mandatory full run was stopped by section
+4.
 
-## 9. Fail-open、页面行为与 determinism
+## 7. Reference, similarity, accounting, and classification status
 
-summary、evaluator 子阶段、Store、Replay、Sidecar 注入均使用 temporary/synthetic
-fixture。summary fail-open 不触发 OCR、截图、等待、滚动、点击、refresh、next、
-规则、收藏、转发、ESC 或 timer 的额外调用；原 stage0/simple_brush spy 回归也
-通过。静态搜索确认 R06 字段只进入 Builder/Store/Replay/sidecar 持久化和派生，
-未进入滚动、停止、切换、收藏、转发或规则控制流。
+Source inspection confirms the frozen implementation uses formal previous-index
+or explicit references rather than container or JSONL ordering; character
+multiset Dice for n=(2,3,4) with 0.20/0.30/0.50 renormalized available weights;
+and 64-bit SHA-256-first-eight-byte big-endian SimHash with short-text fallback.
+The text-length guard precedes n-gram and SimHash construction. R05 partition
+counts remain the accounting authority; ratios share the count denominator;
+uncertain remains conservative; and R06 v1 does not output split/merge
+artifacts. The frozen effective-new, short-text, UI-evidence, comparison-class,
+and cross-layer-conflict contracts remain unchanged.
 
-确定性、candidate-local bounded context、online/Replay equality、以及正常
-reference/context release 均通过；第 5 节的 Store failure release 不通过。
+Their synthetic golden, reference, accounting, effective-new, UI, and class
+matrices were not rerun to completion in this acceptance after the Store
+blocker, so they contribute no PASS decision here.
 
-## 10. 性能与全量验证
+## 8. Builder, Store, Replay, Sidecar, and fail-open status
 
-| 验证 | 本轮结果 |
+The committed summary-finalize Corrective (`a9674d8`) remains in the baseline.
+Its outer finalize release boundary, one-call primary summary path, fixed
+content-free warning, count-only fallback, and candidate-A-to-B continuation
+are documented and have not been modified. The new Store blocker is separate:
+it occurs after a Store screen save and does not alter R03/R04/R05 or screen
+R06 values.
+
+Existing tests cover single evaluator entry through `CandidateOcrBuilder`, R05
+before R06, Store non-recomputation, screen/candidate JSONL equivalence,
+online/Replay equality, strict/tolerant Replay, and Sidecar source immutability.
+Reference, n-gram, SimHash, accounting, effective-new, summary, Store, Replay,
+and Sidecar fail-open injection coverage likewise exists in the committed test
+suite. Full re-execution and the required per-field Replay/Sidecar evidence are
+**NOT COMPLETED in this acceptance** because section 4 requires a stop.
+
+## 9. Page behavior, determinism, and release status
+
+Existing synthetic spy/mock tests cover disabled, record, evaluator-error, and
+Store-error behavior without changing OCR, screenshots, load checks/retries,
+scrolling, waits, candidate switches, focus, refresh, rules, favorite/forward,
+next candidate, ESC, runtime, or stop behavior. No real page was run here.
+The new retained digest is not a page-control-flow change, but it is a bounded
+context/release failure and therefore blocks R06 nevertheless. The required
+full determinism, context/reference-release, and Store lifecycle re-run is
+**NOT COMPLETED** pending the Corrective.
+
+## 10. Performance and test status
+
+No benchmark fixture or threshold was changed. The mandated ten-module
+unittest run, discovery run, R04/R05/R06 benchmarks, compileall, and `pip
+check` were deliberately **NOT RUN after the blocker**. Running them after an
+identified production lifecycle defect would not permit an Acceptance PASS and
+would violate the required immediate-stop handling. Consequently no new R05
+performance status is inferred; R05 formal Acceptance remains BLOCKED and its
+waiver remains the limited automated prerequisite.
+
+## 11. Privacy and platform status
+
+Only a synthetic temporary reproduction was run. No real BOSS page was opened
+and no candidate data was used or read. Metadata-only start inventory was:
+
+| Location | Metadata |
 | --- | --- |
-| 指定十模块 unittest | 578 passed |
-| `unittest discover -s tests -q` | 681 passed |
-| R04 benchmark | PASS，所有行 deterministic |
-| R05 benchmark | `required_performance_gates_pass=true`；本轮 8x64 p95 16.4968 ms，无新的非豁免失败 |
-| R06 20k gates | exact 7.5304 ms、50% changed 10.6242 ms、repeated 6.5638 ms，均 <=15 ms |
-| R06 8-screen | 15.1800 ms，<=100 ms |
-| R06 peak | 最大 592.38 KiB，<=16 MiB |
-| 组合路径 p95 | R05-only 3.0546、R06-only 3.7250、R05+R06 7.0355、Replay 4.1356、Sidecar 18.8043 ms；均为观测值，无自创新 gate |
-| compileall / pip check / diff check | PASS / `No broken requirements found` / PASS |
+| `logs/simple_brush.log` | 7,372,745 bytes; mtime `2026-08-01T15:15:54.4076423+08:00`; SHA-256 `1BE253B07B246AA1B9F3F207F5C22876FA8116A13DA13959221ECCC2AC62AF96` |
+| `data/ocr_runs` | empty file inventory |
 
-R06 benchmark 清楚区分其 synthetic integration fixture 与 R05 正式
-`8x64_unique_pure` fixture；未将组合数值当作 R05 formal PASS。
+No log or data body was read. The end metadata-only check exactly matched the
+start inventory above; no privacy/data-file mutation was observed.
 
-## 11. 隐私与平台
+- Windows real BOSS page: **NOT RUN**.
+- Real candidate data: **NOT USED**.
+- macOS GUI/browser/package: **NOT RUN**.
 
-所有新注入使用合成 OCR 文本和 `TemporaryDirectory`。仅在开始和结束读取了
-`logs/simple_brush.log` 与 `data/ocr_runs` 的 filename、size、mtime、SHA-256/
-inventory；前后完全一致：log 为 7,372,745 bytes，SHA-256
-`1BE253B07B246AA1B9F3F207F5C22876FA8116A13DA13959221ECCC2AC62AF96`，四个 run
-文件仍为 0 bytes 且 SHA-256 为 empty digest。
+## 12. Remaining risk and disposition
 
-- Windows 真实 BOSS 页面：**NOT RUN**。
-- 真实候选人数据：**NOT USED**。
-- macOS GUI/browser/package：**NOT RUN**。
-
-## 12. Corrective、R07 与 production record
-
-必须另开 Corrective：在 `save_candidate()` 的 validation-failure 路径也释放该
-candidate 所属的 `_saved_screen_digests`，并补充合成回归，证明 validation failure、
-append failure、success 三条路径均不保留 digest，同时不得放宽 JSONL 一致性验证。
-不得在本验收中修复。
-
-R07 **不放行**，R05/R06 production record **NOT APPROVED**。待该独立
-Corrective 完成并提交后，必须重新从头执行独立 Change 7 验收。
+The explicit identity-mismatch retention defect leaves R06 automated final
+acceptance **BLOCKED**, R07 not released, and real-page production recording
+**NOT APPROVED**. After a separately committed Corrective, rerun the entire
+Change 7 matrix from a fresh Git and metadata baseline; do not reuse this
+report's partial evidence as a PASS substitute.
