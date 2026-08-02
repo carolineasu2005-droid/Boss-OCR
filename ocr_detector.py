@@ -692,6 +692,21 @@ class DetectionResult:
     dynamic_end_reason: Optional[str] = None
     abort_reason: Optional[str] = None
     interrupt_reason: Optional[str] = None
+    scroll_bottom_candidate: bool = False
+    recovery_reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PositionConfirmationResult:
+    """One bounded first-same recovery attempt; it does not end the scan."""
+
+    attempted: bool
+    bottom_candidate: bool
+    reason: Optional[str]
+    record: Optional[object] = None
+    saved: bool = False
+    position_decision: Optional[PositionDecision] = None
+    promoted_slot: bool = False
 
 
 class MSSScreenCapture:
@@ -779,6 +794,8 @@ class OCRKeywordDetector:
         ),
         rule_evaluation_mode: str = RULE_EVALUATION_MODE_LEGACY_SHADOW,
         dynamic_end_config: DynamicEndConfig = DynamicEndConfig(),
+        restore_focus: Optional[Callable[[], bool]] = None,
+        interrupt_reason_provider: Optional[Callable[[], Optional[str]]] = None,
     ):
         if max_scans < 1:
             raise ValueError("max_scans must be at least 1")
@@ -798,6 +815,10 @@ class OCRKeywordDetector:
         self.dynamic_end_config = dynamic_end_config
         self.dynamic_end_state = DynamicEndState(mode=dynamic_end_config.mode)
         self.last_observation_result = None
+        self.restore_focus = restore_focus
+        self.interrupt_reason_provider = interrupt_reason_provider
+        self.last_position_confirmation: Optional[PositionConfirmationResult] = None
+        self.saw_scroll_bottom_candidate = False
         self.normalization_config = config_with_effective_min_confidence(
             normalization_config,
             min_confidence,
@@ -852,6 +873,220 @@ class OCRKeywordDetector:
             state.last_comparable_record = record
             state.last_comparable_record_id = getattr(record, "screen_id", None)
             state.last_comparable_exact_hash = getattr(record, "exact_hash", None)
+
+    def _interrupt_reason(self) -> Optional[str]:
+        """Read an injected stop fact without creating a new stop mechanism."""
+
+        if self.interrupt_reason_provider is None:
+            return None
+        try:
+            reason = self.interrupt_reason_provider()
+        except Exception:
+            return None
+        return reason if reason in ("user_interrupted", "runtime_expired") else None
+
+    @staticmethod
+    def _callback_failure_reason(callback_result: object) -> Optional[str]:
+        if callback_result is None:
+            return "position_unresolved"
+        if getattr(callback_result, "saved", False) is not True:
+            return "store_failed"
+        decision = getattr(callback_result, "position_decision", None)
+        if decision is None:
+            return "position_unresolved"
+        if getattr(callback_result, "load_health", None) is not True:
+            return "load_failed"
+        if getattr(callback_result, "ocr_health", None) is not True:
+            return "ocr_failed"
+        if getattr(callback_result, "identity_health", None) is not True:
+            return "switch_failed"
+        if (
+            getattr(decision, "position_status", None) != "same"
+            or getattr(decision, "insufficient_evidence", True)
+        ):
+            return "position_unresolved"
+        return None
+
+    def _recovery_is_allowed(
+        self,
+        callback_result: object,
+        scan_number: int,
+    ) -> bool:
+        state = self.dynamic_end_state
+        decision = getattr(callback_result, "position_decision", None)
+        return (
+            state.mode in ("safe", "full")
+            and scan_number > 1
+            and state.normal_scroll_count > 0
+            and state.recovery_used is False
+            and state.scan_slot_count < 8
+            and scan_number < min(self.max_scans, 8)
+            and getattr(callback_result, "saved", False) is True
+            and getattr(decision, "position_status", None) == "same"
+            and getattr(callback_result, "load_health", None) is True
+            and getattr(callback_result, "ocr_health", None) is True
+            and getattr(callback_result, "identity_health", None) is True
+            and self._interrupt_reason() is None
+        )
+
+    def _rule_confirmation_result(
+        self,
+        first: ScanObservation,
+        scan_number: int,
+        observations: List[ScanObservation],
+    ) -> DetectionResult:
+        """Preserve the existing one-rule-confirmation early-return contract."""
+
+        self.wait(self.confirmation_seconds)
+        confirmation = self._observe(scan_number, [first.matched_rule])
+        observations.append(confirmation)
+        callback_result = self._notify_observation(
+            confirmation,
+            "rule_confirmation",
+            False,
+            scan_number,
+        )
+        self.last_observation_result = callback_result
+        self._update_dynamic_end_state(
+            callback_result, is_formal_screen=False,
+        )
+        confirmed = confirmation.matched_rule == first.matched_rule
+        return DetectionResult(
+            success=True,
+            confirmed_match=confirmed,
+            matched_keyword=first.matched_keyword if confirmed else None,
+            scans_completed=self.dynamic_end_state.scan_slot_count,
+            observations=observations,
+            error=None if confirmed else "second OCR pass did not confirm the match",
+            scroll_bottom_candidate=self.saw_scroll_bottom_candidate,
+            recovery_reason=(
+                self.last_position_confirmation.reason
+                if self.last_position_confirmation is not None else None
+            ),
+        )
+
+    def _position_confirmation_capture_type(
+        self,
+        observation: ScanObservation,
+    ) -> Tuple[str, bool, Optional[int]]:
+        """Route exact-different confirmation evidence into its promoted formal slot."""
+
+        fingerprint = observation.fingerprint
+        current_hash = getattr(fingerprint, "exact_hash", None)
+        previous_hash = self.dynamic_end_state.last_comparable_exact_hash
+        if (
+            isinstance(current_hash, str)
+            and isinstance(previous_hash, str)
+            and current_hash != previous_hash
+        ):
+            slot = min(8, self.dynamic_end_state.scan_slot_count + 1)
+            bind_fingerprint_screen_index(observation, slot)
+            return "formal_screen", True, slot
+        return "position_confirmation", False, None
+
+    def _attempt_position_confirmation(
+        self,
+        rules: Iterable[KeywordRule],
+        observations: List[ScanObservation],
+    ) -> Tuple[PositionConfirmationResult, Optional[DetectionResult]]:
+        """Run the single safe/full recovery sequence without ending the scan."""
+
+        state = self.dynamic_end_state
+        state.recovery_used = True
+        interrupt_reason = self._interrupt_reason()
+        if interrupt_reason is not None:
+            return PositionConfirmationResult(True, False, interrupt_reason), None
+        if self.restore_focus is None:
+            return PositionConfirmationResult(True, False, "focus_restore_failed"), None
+
+        state.focus_restore_count += 1
+        try:
+            focus_restored = self.restore_focus() is True
+        except Exception:
+            focus_restored = False
+        if not focus_restored:
+            return PositionConfirmationResult(True, False, "focus_restore_failed"), None
+        interrupt_reason = self._interrupt_reason()
+        if interrupt_reason is not None:
+            return PositionConfirmationResult(True, False, interrupt_reason), None
+        if self.scroll is None:
+            return PositionConfirmationResult(True, False, "scroll_failed"), None
+
+        state.scroll_retry_count += 1
+        try:
+            self.scroll()
+        except Exception:
+            interrupt_reason = self._interrupt_reason()
+            return PositionConfirmationResult(
+                True, False, interrupt_reason or "scroll_failed",
+            ), None
+        interrupt_reason = self._interrupt_reason()
+        if interrupt_reason is not None:
+            return PositionConfirmationResult(True, False, interrupt_reason), None
+        try:
+            self.wait(self.settle_seconds)
+        except Exception:
+            interrupt_reason = self._interrupt_reason()
+            return PositionConfirmationResult(
+                True, False, interrupt_reason or "position_unresolved",
+            ), None
+        interrupt_reason = self._interrupt_reason()
+        if interrupt_reason is not None:
+            return PositionConfirmationResult(True, False, interrupt_reason), None
+
+        next_scan_number = min(8, state.scan_slot_count + 1)
+        try:
+            confirmation = self.capture_observation(next_scan_number)
+        except Exception:
+            interrupt_reason = self._interrupt_reason()
+            return PositionConfirmationResult(
+                True, False, interrupt_reason or "ocr_failed",
+            ), None
+        interrupt_reason = self._interrupt_reason()
+        if interrupt_reason is not None:
+            return PositionConfirmationResult(True, False, interrupt_reason), None
+        try:
+            confirmation = self._match_observation(confirmation, rules)
+        except Exception:
+            return PositionConfirmationResult(True, False, "ocr_failed"), None
+        observations.append(confirmation)
+        capture_type, is_formal_screen, screen_index = (
+            self._position_confirmation_capture_type(confirmation)
+        )
+        callback_result = self._notify_observation(
+            confirmation, capture_type, is_formal_screen, screen_index,
+        )
+        self.last_observation_result = callback_result
+        self._update_dynamic_end_state(
+            callback_result, is_formal_screen=is_formal_screen,
+        )
+
+        if confirmation.matched_rule is not None:
+            recovery = PositionConfirmationResult(
+                True, False, "rule_match",
+                record=getattr(callback_result, "record", None),
+                saved=getattr(callback_result, "saved", False) is True,
+                position_decision=getattr(callback_result, "position_decision", None),
+                promoted_slot=is_formal_screen,
+            )
+            return recovery, self._rule_confirmation_result(
+                confirmation, self.dynamic_end_state.scan_slot_count, observations,
+            )
+
+        failure_reason = self._callback_failure_reason(callback_result)
+        bottom_candidate = (
+            capture_type == "position_confirmation"
+            and failure_reason is None
+        )
+        return PositionConfirmationResult(
+            True,
+            bottom_candidate,
+            "scroll_bottom_candidate" if bottom_candidate else failure_reason,
+            record=getattr(callback_result, "record", None),
+            saved=getattr(callback_result, "saved", False) is True,
+            position_decision=getattr(callback_result, "position_decision", None),
+            promoted_slot=is_formal_screen,
+        ), None
 
     def capture_observation(self, scan_number: int) -> ScanObservation:
         started = time.perf_counter()
@@ -980,8 +1215,14 @@ class OCRKeywordDetector:
         observations = []
         self.dynamic_end_state = DynamicEndState(mode=self.dynamic_end_config.mode)
         self.last_observation_result = None
+        self.last_position_confirmation = None
+        self.saw_scroll_bottom_candidate = False
+        promoted_slot_to_skip = None
         try:
             for scan_number in range(1, self.max_scans + 1):
+                if promoted_slot_to_skip == scan_number:
+                    promoted_slot_to_skip = None
+                    continue
                 if scan_number > 1:
                     if self.scroll is None:
                         break
@@ -1018,36 +1259,39 @@ class OCRKeywordDetector:
                         first.matched_keyword,
                     )
                 if first.matched_rule is None:
+                    if self._recovery_is_allowed(callback_result, scan_number):
+                        recovery, rule_result = self._attempt_position_confirmation(
+                            rules, observations,
+                        )
+                        self.last_position_confirmation = recovery
+                        self.saw_scroll_bottom_candidate = (
+                            self.saw_scroll_bottom_candidate
+                            or recovery.bottom_candidate
+                        )
+                        if rule_result is not None:
+                            return replace(
+                                rule_result,
+                                scroll_bottom_candidate=recovery.bottom_candidate,
+                                recovery_reason=recovery.reason,
+                            )
+                        if recovery.promoted_slot:
+                            promoted_slot_to_skip = scan_number + 1
                     continue
 
-                self.wait(self.confirmation_seconds)
-                confirmation = self._observe(scan_number, [first.matched_rule])
-                observations.append(confirmation)
-                callback_result = self._notify_observation(
-                    confirmation,
-                    "rule_confirmation",
-                    False,
-                    scan_number,
-                )
-                self.last_observation_result = callback_result
-                self._update_dynamic_end_state(
-                    callback_result, is_formal_screen=False,
-                )
-                confirmed = confirmation.matched_rule == first.matched_rule
-                return DetectionResult(
-                    success=True,
-                    confirmed_match=confirmed,
-                    matched_keyword=first.matched_keyword if confirmed else None,
-                    scans_completed=scan_number,
-                    observations=observations,
-                    error=None if confirmed else "second OCR pass did not confirm the match",
+                return self._rule_confirmation_result(
+                    first, scan_number, observations,
                 )
 
             return DetectionResult(
                 success=True,
                 confirmed_match=False,
-                scans_completed=min(self.max_scans, len(observations)),
+                scans_completed=self.dynamic_end_state.scan_slot_count,
                 observations=observations,
+                scroll_bottom_candidate=self.saw_scroll_bottom_candidate,
+                recovery_reason=(
+                    self.last_position_confirmation.reason
+                    if self.last_position_confirmation is not None else None
+                ),
             )
         except Exception as exc:
             logger.error(

@@ -662,6 +662,9 @@ class RecordedObservationResult:
     record: Optional[object]
     saved: bool
     position_decision: Optional[object] = None
+    load_health: Optional[bool] = None
+    ocr_health: Optional[bool] = None
+    identity_health: Optional[bool] = None
 
 
 def create_ocr_record_store():
@@ -799,7 +802,10 @@ def _record_ocr_observation_result(
             confidence_threshold_source="run_manifest",
         )
         position_decision = None
-        if capture_type == CaptureType.FORMAL_SCREEN and is_formal_screen:
+        if capture_type in (
+            CaptureType.FORMAL_SCREEN,
+            CaptureType.POSITION_CONFIRMATION,
+        ):
             canonical_record = record
             try:
                 load_health, _load_reason = evaluate_detail_page_load(
@@ -826,21 +832,48 @@ def _record_ocr_observation_result(
                 ocr_health=ocr_health,
                 identity_health=(current_candidate_builder is not None),
             )
+            if capture_type == CaptureType.POSITION_CONFIRMATION:
+                prediction_reason = (
+                    "scroll_bottom_candidate"
+                    if (
+                        position_decision.position_status == "same"
+                        and not position_decision.insufficient_evidence
+                    ) else "position_confirmation_unresolved"
+                )
+            elif (
+                position_decision.position_status == "same"
+                and getattr(dynamic_state, "recovery_used", False)
+            ):
+                prediction_reason = "insufficient_evidence_after_recovery"
+            else:
+                prediction_reason = position_decision.prediction_reason
             record = replace(
                 record,
                 dynamic_end_version=DYNAMIC_END_VERSION,
                 position_status=position_decision.position_status,
                 page_change_status=position_decision.page_change_status,
                 reference_screen_id=position_decision.reference_screen_id,
-                is_position_confirmation=False,
-                prediction_reason=position_decision.prediction_reason,
+                is_position_confirmation=(
+                    capture_type == CaptureType.POSITION_CONFIRMATION
+                ),
+                prediction_reason=prediction_reason,
             )
             record = current_candidate_builder.replace_latest_screen_record(
                 canonical_record, record,
             )
         recorded_observation_ids[observation_identity] = observation
         saved = bool(ocr_record_store.save_screen(record))
-        return RecordedObservationResult(record, saved, position_decision)
+        return RecordedObservationResult(
+            record,
+            saved,
+            position_decision,
+            load_health=(load_health if position_decision is not None else None),
+            ocr_health=(ocr_health if position_decision is not None else None),
+            identity_health=(
+                (current_candidate_builder is not None)
+                if position_decision is not None else None
+            ),
+        )
     except Exception as exc:
         ocr_record_store.save_error(
             type(exc).__name__,
@@ -2046,6 +2079,14 @@ def ocr_scroll_down():
     pyautogui.scroll(-steps)
 
 
+def ocr_interrupt_reason():
+    """Expose the existing stop fact to R07 without starting a new lifecycle."""
+
+    if not stop_event:
+        return None
+    return "runtime_expired" if stop_reason == "run_duration_elapsed" else "user_interrupted"
+
+
 def remaining_stay_seconds(target_seconds, started_at, now=None):
     """Return only the unspent part of the original candidate stay budget."""
     current = time.monotonic() if now is None else now
@@ -2101,6 +2142,9 @@ def ensure_ocr_region_calibrated():
             OCR_MIN_CONFIDENCE,
         ),
         rule_evaluation_mode=R04_RULE_EVALUATION_MODE,
+        dynamic_end_config=DYNAMIC_END_CONFIG,
+        restore_focus=restore_candidate_page_focus,
+        interrupt_reason_provider=ocr_interrupt_reason,
     )
     logger.info(
         '✅ OCR 校准完成: left=%s top=%s width=%s height=%s',

@@ -30,6 +30,7 @@ from ocr_detector import (
     RULE_EVALUATION_MODE_LEGACY_SHADOW,
     FingerprintBuildError,
     OCRKeywordDetector,
+    PositionDecision,
     RapidOCRBackend,
     ScanObservation,
     ScreenFingerprint,
@@ -170,6 +171,101 @@ class PositionClassificationTests(unittest.TestCase):
                 decision = self.decide(previous, current, **health)
                 self.assertEqual(decision.position_status, "unavailable")
                 self.assertTrue(decision.insufficient_evidence)
+
+
+class FirstSameRecoveryFailureTests(unittest.TestCase):
+    def _detector(self, *, callback, restore_focus=Mock(return_value=True),
+                  scroll=None, wait=None, interrupt_reason_provider=None):
+        return OCRKeywordDetector(
+            backend=FakeBackend(["no rule match"] * 4),
+            capture=FakeCapture(),
+            region=ScreenRegion(0, 0, 100, 100),
+            max_scans=3,
+            scroll=Mock() if scroll is None else scroll,
+            wait=Mock() if wait is None else wait,
+            observation_callback=callback,
+            dynamic_end_config=DynamicEndConfig(mode="safe"),
+            restore_focus=restore_focus,
+            interrupt_reason_provider=interrupt_reason_provider,
+        )
+
+    @staticmethod
+    def _callback_with_confirmation(**confirmation_values):
+        call_count = 0
+
+        def callback(_observation, _capture_type, _formal, _screen_index):
+            nonlocal call_count
+            call_count += 1
+            initial = call_count == 1
+            values = dict(
+                record=SimpleNamespace(
+                    screen_id="screen-{0}".format(call_count),
+                    exact_hash="a" * 64,
+                ),
+                saved=True,
+                position_decision=PositionDecision(
+                    "initial" if initial else "same",
+                    "initial" if initial else "same",
+                    None if initial else "screen-{0}".format(call_count - 1),
+                    "test",
+                ),
+                load_health=True,
+                ocr_health=True,
+                identity_health=True,
+            )
+            if call_count == 3:
+                values.update(confirmation_values)
+            return SimpleNamespace(**values)
+
+        return callback
+
+    def test_confirmation_failure_reasons_are_precise_and_do_not_end_scan(self):
+        cases = (
+            ("load_failed", {"load_health": False}),
+            ("ocr_failed", {"ocr_health": False}),
+            ("switch_failed", {"identity_health": False}),
+            ("store_failed", {"saved": False}),
+            (
+                "position_unresolved",
+                {"position_decision": PositionDecision(
+                    "uncertain", "same", "screen-2", "test", True,
+                )},
+            ),
+        )
+        for expected, values in cases:
+            with self.subTest(expected=expected):
+                detector = self._detector(
+                    callback=self._callback_with_confirmation(**values),
+                )
+                result = detector.detect(single_rule("absent"))
+                self.assertEqual(result.recovery_reason, expected)
+                self.assertIsNone(result.dynamic_end_reason)
+                self.assertFalse(result.confirmed_match)
+
+    def test_focus_scroll_capture_and_interrupt_failures_are_precise(self):
+        callback = self._callback_with_confirmation()
+        detector = self._detector(callback=callback, restore_focus=Mock(return_value=False))
+        self.assertEqual(detector.detect(single_rule("absent")).recovery_reason, "focus_restore_failed")
+
+        scroll = Mock(side_effect=[None, RuntimeError("synthetic"), None])
+        detector = self._detector(
+            callback=self._callback_with_confirmation(), scroll=scroll,
+        )
+        self.assertEqual(detector.detect(single_rule("absent")).recovery_reason, "scroll_failed")
+
+        interrupt_calls = iter((None, "user_interrupted"))
+        detector = self._detector(
+            callback=self._callback_with_confirmation(),
+            interrupt_reason_provider=lambda: next(interrupt_calls, "user_interrupted"),
+        )
+        self.assertEqual(detector.detect(single_rule("absent")).recovery_reason, "user_interrupted")
+
+        runtime_calls = iter((None, "runtime_expired"))
+        detector = self._detector(
+            callback=self._callback_with_confirmation(),
+            interrupt_reason_provider=lambda: next(runtime_calls, "runtime_expired"),
+        )
+        self.assertEqual(detector.detect(single_rule("absent")).recovery_reason, "runtime_expired")
 
 
 def render_parameterized_log(call):

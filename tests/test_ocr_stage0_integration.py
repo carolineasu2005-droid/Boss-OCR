@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import simple_brush
 import ocr_normalization
-from ocr_detector import OCRKeywordDetector, ScanObservation
+from ocr_detector import DynamicEndConfig, OCRKeywordDetector, ScanObservation
 from ocr_normalization import NormalizationBox, normalize_ocr_text
 from ocr_records import CaptureStatus, CaptureType, RunStatus
 from ocr_text import OCRItem
@@ -297,6 +297,181 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
         self.assertEqual(detector.dynamic_end_state.normal_scroll_count, 1)
         self.assertEqual(detector.dynamic_end_state.ocr_attempt_count, 2)
         self.assertEqual(detector.dynamic_end_state.unique_position_count, 1)
+
+    @staticmethod
+    def _recovery_item(text):
+        return OCRItem(
+            text,
+            0.99,
+            ((0, 0), (320, 0), (320, 20), (0, 20)),
+        )
+
+    def _run_recovery_detector(self, *, mode, texts, max_scans, store=None):
+        store = FakeStore() if store is None else store
+        self.start_builder(store)
+        capture = FakeCapture()
+        backend = Mock()
+        backend.recognize.side_effect = [
+            [self._recovery_item(text)] for text in texts
+        ]
+        scroll = Mock()
+        wait = Mock()
+        restore_focus = Mock(return_value=True)
+        detector = OCRKeywordDetector(
+            backend=backend,
+            capture=capture,
+            region=Mock(),
+            max_scans=max_scans,
+            scroll=scroll,
+            wait=wait,
+            observation_callback=simple_brush.record_detection_observation,
+            dynamic_end_config=DynamicEndConfig(mode=mode),
+            restore_focus=restore_focus,
+        )
+        simple_brush.ocr_detector = detector
+        result = detector.detect(simple_brush.parse_keyword_rules('"不存在"'))
+        return store, capture, scroll, wait, restore_focus, detector, result
+
+    def test_shadow_and_off_keep_first_same_recovery_side_effect_free(self):
+        for mode in ("off", "shadow"):
+            with self.subTest(mode=mode):
+                store, capture, scroll, wait, restore, detector, result = (
+                    self._run_recovery_detector(
+                        mode=mode,
+                        texts=("足够长的同一视觉位置内容用于保持加载健康" * 2,) * 2,
+                        max_scans=2,
+                    )
+                )
+                self.assertFalse(result.scroll_bottom_candidate)
+                restore.assert_not_called()
+                self.assertEqual(capture.calls, 2)
+                self.assertEqual(scroll.call_count, 1)
+                self.assertEqual(wait.call_count, 1)
+                self.assertEqual(detector.dynamic_end_state.focus_restore_count, 0)
+                self.assertEqual(detector.dynamic_end_state.scroll_retry_count, 0)
+                self.assertFalse(detector.dynamic_end_state.recovery_used)
+                self.assertNotIn(
+                    CaptureType.POSITION_CONFIRMATION,
+                    [record.capture_type for record in store.screens],
+                )
+
+    def test_safe_first_same_confirms_once_without_early_end(self):
+        same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2
+        store, capture, scroll, wait, restore, detector, result = (
+            self._run_recovery_detector(
+                mode="safe", texts=(same_text,) * 4, max_scans=3,
+            )
+        )
+
+        self.assertFalse(result.confirmed_match)
+        self.assertIsNone(result.dynamic_end_reason)
+        self.assertTrue(result.scroll_bottom_candidate)
+        self.assertEqual(capture.calls, 4)
+        self.assertEqual(scroll.call_count, 3)  # 2 normal + 1 retry
+        self.assertEqual(wait.call_count, 3)  # 2 normal settle + confirmation settle
+        restore.assert_called_once()
+        self.assertEqual(
+            [record.capture_type for record in store.screens],
+            [
+                CaptureType.FORMAL_SCREEN,
+                CaptureType.FORMAL_SCREEN,
+                CaptureType.POSITION_CONFIRMATION,
+                CaptureType.FORMAL_SCREEN,
+            ],
+        )
+        self.assertTrue(store.screens[2].is_position_confirmation)
+        self.assertEqual(store.screens[2].position_status, "same")
+        self.assertEqual(
+            store.screens[3].prediction_reason,
+            "insufficient_evidence_after_recovery",
+        )
+        self.assertEqual(detector.dynamic_end_state.scan_slot_count, 3)
+        self.assertEqual(detector.dynamic_end_state.unique_position_count, 1)
+        self.assertEqual(detector.dynamic_end_state.ocr_attempt_count, 4)
+        self.assertEqual(detector.dynamic_end_state.normal_scroll_count, 2)
+        self.assertEqual(detector.dynamic_end_state.focus_restore_count, 1)
+        self.assertEqual(detector.dynamic_end_state.scroll_retry_count, 1)
+
+    def test_confirmation_store_failure_is_not_a_bottom_candidate_or_retry(self):
+        same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2
+        store = FakeStore()
+        original_save_screen = store.save_screen
+        save_count = 0
+
+        def save_screen(record):
+            nonlocal save_count
+            save_count += 1
+            was_failed = store.fail_screens
+            store.fail_screens = save_count == 3  # confirmation only
+            try:
+                return original_save_screen(record)
+            finally:
+                store.fail_screens = was_failed
+
+        store.save_screen = Mock(side_effect=save_screen)
+        store, capture, scroll, wait, restore, detector, result = (
+            self._run_recovery_detector(
+                mode="safe", texts=(same_text,) * 4, max_scans=3, store=store,
+            )
+        )
+
+        self.assertEqual(store.save_screen.call_count, 4)
+        self.assertEqual(capture.calls, 4)
+        self.assertEqual(scroll.call_count, 3)
+        self.assertEqual(wait.call_count, 3)
+        restore.assert_called_once()
+        self.assertFalse(result.scroll_bottom_candidate)
+        self.assertEqual(result.recovery_reason, "store_failed")
+        self.assertEqual(detector.dynamic_end_state.scroll_retry_count, 1)
+
+    def test_recovery_never_invokes_page_lifecycle_or_next(self):
+        same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2
+        with patch.object(simple_brush, "run_detail_load_gate", side_effect=AssertionError("P0")), \
+             patch.object(simple_brush, "confirm_candidate_switch", side_effect=AssertionError("R01")), \
+             patch.object(simple_brush, "next_candidate", side_effect=AssertionError("next")):
+            self._run_recovery_detector(
+                mode="safe", texts=(same_text,) * 4, max_scans=3,
+            )
+
+    def test_changed_confirmation_is_promoted_once_and_eighth_same_does_not_recover(self):
+        first = "第一段足够长的内容用于保持加载健康" * 2
+        changed = "第二段不同且足够长的内容用于保持加载健康" * 2
+        later = "第三段不同且足够长的内容用于保持加载健康" * 2
+        store, capture, scroll, wait, restore, detector, _result = (
+            self._run_recovery_detector(
+                mode="full", texts=(first, first, changed, later), max_scans=4,
+            )
+        )
+        self.assertEqual(capture.calls, 4)
+        self.assertEqual(scroll.call_count, 3)  # slot 2, retry, slot 4
+        self.assertEqual(wait.call_count, 3)
+        restore.assert_called_once()
+        self.assertEqual(
+            [record.capture_type for record in store.screens],
+            [CaptureType.FORMAL_SCREEN] * 4,
+        )
+        self.assertEqual(store.screens[2].screen_index, 3)
+        self.assertEqual(store.screens[2].position_status, "changed")
+        self.assertEqual(detector.dynamic_end_state.scan_slot_count, 4)
+        self.assertEqual(detector.dynamic_end_state.unique_position_count, 3)
+
+        values = tuple(
+            "第{0}段不同且足够长的内容用于保持加载健康".format(index) * 2
+            for index in range(1, 8)
+        )
+        eighth_store, eighth_capture, eighth_scroll, eighth_wait, eighth_restore, eighth_detector, _ = (
+            self._run_recovery_detector(
+                mode="safe", texts=values + (values[-1],), max_scans=8,
+            )
+        )
+        self.assertEqual(eighth_capture.calls, 8)
+        self.assertEqual(eighth_scroll.call_count, 7)
+        self.assertEqual(eighth_wait.call_count, 7)
+        eighth_restore.assert_not_called()
+        self.assertEqual(eighth_detector.dynamic_end_state.focus_restore_count, 0)
+        self.assertEqual(eighth_detector.dynamic_end_state.scroll_retry_count, 0)
+        self.assertEqual(eighth_detector.dynamic_end_state.scan_slot_count, 8)
+        self.assertEqual(eighth_store.screens[-1].position_status, "same")
 
     def test_normalizer_failure_keeps_raw_screen_and_does_not_add_page_calls(self):
         store = FakeStore()
