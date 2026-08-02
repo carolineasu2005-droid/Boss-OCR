@@ -174,7 +174,7 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
         self.assertEqual(len(store.screens), 2)
         self.assertEqual(
             [record.capture_type for record in store.screens],
-            [CaptureType.FORMAL_SCREEN, CaptureType.SCROLL_CONFIRMATION],
+            [CaptureType.FORMAL_SCREEN, CaptureType.RULE_CONFIRMATION],
         )
         self.assertEqual(
             [record.is_formal_screen for record in store.screens],
@@ -223,7 +223,7 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
 
         self.assertTrue(result.saved)
         self.assertIs(result.record, store.screens[0])
-        self.assertIsNone(result.position_decision)
+        self.assertEqual(result.position_decision.position_status, "initial")
 
         failing_store = FakeStore(fail_screens=True)
         simple_brush.current_candidate_builder = None
@@ -238,6 +238,65 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
         )
         self.assertFalse(failed.saved)
         self.assertEqual(len(failing_store.screens), 1)
+
+    def test_formal_slots_build_classify_and_save_one_canonical_record_once(self):
+        store = FakeStore()
+        builder = self.start_builder(store)
+        capture = FakeCapture()
+        backend = Mock()
+        backend.recognize.return_value = [
+            OCRItem(
+                "同一视觉位置的完整候选人内容用于通过既有加载健康阈值并保持足够长的文本", 0.99,
+                ((0, 0), (20, 0), (20, 10), (0, 10)),
+            )
+        ]
+        scroll = Mock()
+        wait = Mock()
+        detector = OCRKeywordDetector(
+            backend=backend,
+            capture=capture,
+            region=Mock(),
+            max_scans=2,
+            scroll=scroll,
+            wait=wait,
+            observation_callback=simple_brush.record_detection_observation,
+        )
+        simple_brush.ocr_detector = detector
+
+        with patch.object(
+            builder, "build_screen_record", wraps=builder.build_screen_record,
+        ) as build, patch.object(
+            detector, "_match_observation", wraps=detector._match_observation,
+        ) as rule, patch(
+            "simple_brush.classify_position", wraps=simple_brush.classify_position,
+        ) as classify, patch.object(
+            store, "save_screen", wraps=store.save_screen,
+        ) as save:
+            result = detector.detect(simple_brush.parse_keyword_rules('"不存在"'))
+
+        self.assertFalse(result.confirmed_match)
+        self.assertEqual(capture.calls, 2)
+        self.assertEqual(rule.call_count, 2)
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(classify.call_count, 2)
+        self.assertEqual(save.call_count, 2)
+        scroll.assert_called_once()
+        self.assertEqual(
+            [record.capture_type for record in store.screens],
+            [CaptureType.FORMAL_SCREEN, CaptureType.FORMAL_SCREEN],
+        )
+        self.assertEqual(
+            [record.position_status for record in store.screens],
+            ["initial", "same"],
+        )
+        self.assertEqual(store.screens[1].reference_screen_id, store.screens[0].screen_id)
+        self.assertIs(builder._screens[0], store.screens[0])
+        self.assertIs(builder._screens[1], store.screens[1])
+        self.assertTrue(detector.last_observation_result.saved)
+        self.assertEqual(detector.dynamic_end_state.scan_slot_count, 2)
+        self.assertEqual(detector.dynamic_end_state.normal_scroll_count, 1)
+        self.assertEqual(detector.dynamic_end_state.ocr_attempt_count, 2)
+        self.assertEqual(detector.dynamic_end_state.unique_position_count, 1)
 
     def test_normalizer_failure_keeps_raw_screen_and_does_not_add_page_calls(self):
         store = FakeStore()

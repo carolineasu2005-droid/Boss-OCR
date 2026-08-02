@@ -31,6 +31,146 @@ logger = logging.getLogger(__name__)
 DYNAMIC_END_VERSION = "r07-v1"
 DYNAMIC_END_DEFAULT_MODE = "shadow"
 DYNAMIC_END_MODES = ("off", "shadow", "safe", "full")
+POSITION_STATUSES = ("initial", "changed", "same", "uncertain", "unavailable")
+PAGE_CHANGE_STATUSES = ("initial", "changed", "same", "unavailable")
+
+
+@dataclass(frozen=True)
+class PositionDecision:
+    """Pure R07 classification of one canonical record against its predecessor."""
+
+    position_status: str
+    page_change_status: str
+    reference_screen_id: Optional[str]
+    prediction_reason: Optional[str]
+    insufficient_evidence: bool = False
+
+    def __post_init__(self) -> None:
+        if self.position_status not in POSITION_STATUSES:
+            raise ValueError("position status is invalid")
+        if self.page_change_status not in PAGE_CHANGE_STATUSES:
+            raise ValueError("page change status is invalid")
+        if not isinstance(self.insufficient_evidence, bool):
+            raise ValueError("insufficient_evidence must be a boolean")
+
+
+def _record_value(record: object, name: str, default=None):
+    return getattr(record, name, default) if record is not None else default
+
+
+def _enum_value(value):
+    return getattr(value, "value", value)
+
+
+def _record_has_uncertain_evidence(record: object) -> bool:
+    """Read existing R05/R06 projections only; never derive them again."""
+
+    aggregation_status = _enum_value(_record_value(record, "aggregation_status"))
+    if aggregation_status not in (None, "not_attempted", "completed"):
+        return True
+    if any(
+        bool(_record_value(record, name, ()))
+        for name in ("uncertain_segment_ids",)
+    ):
+        return True
+    if any(
+        (_record_value(record, name) or 0) > 0
+        for name in ("uncertain_segment_count", "uncertain_char_count")
+    ):
+        return True
+    if _enum_value(_record_value(record, "aggregation_duplicate_risk")) == "elevated":
+        return True
+
+    result = _record_value(record, "similarity_result")
+    if result is None:
+        return False
+    if _enum_value(getattr(result, "effective_new_status", None)) == "possible":
+        return True
+    if _enum_value(getattr(result, "comparison_class", None)) == "uncertain":
+        return True
+    if _enum_value(getattr(result, "similarity_status", None)) in (
+        "partial", "failed", "unavailable",
+    ):
+        return True
+    warnings = tuple(getattr(result, "warning_codes", ()) or ()) + tuple(
+        _record_value(record, "aggregation_warning_codes", ()) or ()
+    )
+    return any(
+        any(token in str(code).lower() for token in ("possible", "uncertain", "conflict", "mismatch"))
+        for code in warnings
+    )
+
+
+def _record_has_effective_new_content(record: object) -> bool:
+    """Return only existing R05/R06 positive evidence, including protected short text."""
+
+    if _record_value(record, "has_effective_new_text") is True:
+        return True
+    result = _record_value(record, "similarity_result")
+    if result is None:
+        return False
+    if getattr(result, "has_effective_new_text", None) is True:
+        return True
+    if _enum_value(getattr(result, "effective_new_status", None)) == "present":
+        return True
+    if (getattr(result, "effective_new_segment_count", None) or 0) > 0:
+        return True
+    return any(
+        getattr(decision, "reason", None) == "short_text_protected"
+        and _enum_value(getattr(decision, "decision", None)) == "effective"
+        for decision in tuple(getattr(result, "effective_new_decisions", ()) or ())
+    )
+
+
+def classify_position(
+    previous_record: Optional[object],
+    current_record: object,
+    *,
+    load_health: Optional[bool],
+    ocr_health: Optional[bool],
+    identity_health: Optional[bool],
+) -> PositionDecision:
+    """Classify a saved-screen candidate without OCR, Store, or page effects."""
+
+    if previous_record is None:
+        return PositionDecision("initial", "initial", None, "initial_screen")
+
+    reference_screen_id = _record_value(previous_record, "screen_id")
+    previous_hash = _record_value(previous_record, "exact_hash")
+    current_hash = _record_value(current_record, "exact_hash")
+    previous_version = _record_value(previous_record, "fingerprint_version")
+    current_version = _record_value(current_record, "fingerprint_version")
+    if (
+        load_health is not True
+        or ocr_health is not True
+        or identity_health is not True
+        or not isinstance(previous_hash, str)
+        or not isinstance(current_hash, str)
+        or not isinstance(previous_version, str)
+        or not isinstance(current_version, str)
+    ):
+        return PositionDecision(
+            "unavailable", "unavailable", reference_screen_id,
+            "position_unavailable", True,
+        )
+
+    exact_same = previous_hash == current_hash
+    page_change_status = "same" if exact_same else "changed"
+    if _record_has_uncertain_evidence(current_record):
+        return PositionDecision(
+            "uncertain", page_change_status, reference_screen_id,
+            "position_uncertain", True,
+        )
+
+    if exact_same and not _record_has_effective_new_content(current_record):
+        return PositionDecision(
+            "same", "same", reference_screen_id, "exact_same",
+        )
+
+    return PositionDecision(
+        "changed", page_change_status, reference_screen_id,
+        "effective_new_content" if _record_has_effective_new_content(current_record) else "exact_different",
+    )
 
 
 @dataclass(frozen=True)
@@ -67,6 +207,7 @@ class DynamicEndState:
     scroll_retry_count: int = 0
     focus_restore_count: int = 0
     consecutive_no_new_count: int = 0
+    last_comparable_record: Optional[object] = None
     last_comparable_record_id: Optional[str] = None
     last_comparable_exact_hash: Optional[str] = None
     first_predicted_end_screen: Optional[int] = None
@@ -631,12 +772,13 @@ class OCRKeywordDetector:
         settle_seconds: float = 0.6,
         confirmation_seconds: float = 0.7,
         observation_callback: Optional[
-            Callable[[ScanObservation, str, bool, Optional[int]], None]
+            Callable[[ScanObservation, str, bool, Optional[int]], object]
         ] = None,
         normalization_config: OcrNormalizationConfig = (
             DEFAULT_OCR_NORMALIZATION_CONFIG
         ),
         rule_evaluation_mode: str = RULE_EVALUATION_MODE_LEGACY_SHADOW,
+        dynamic_end_config: DynamicEndConfig = DynamicEndConfig(),
     ):
         if max_scans < 1:
             raise ValueError("max_scans must be at least 1")
@@ -653,6 +795,9 @@ class OCRKeywordDetector:
         if rule_evaluation_mode != RULE_EVALUATION_MODE_LEGACY_SHADOW:
             raise ValueError("unsupported rule evaluation mode")
         self.rule_evaluation_mode = rule_evaluation_mode
+        self.dynamic_end_config = dynamic_end_config
+        self.dynamic_end_state = DynamicEndState(mode=dynamic_end_config.mode)
+        self.last_observation_result = None
         self.normalization_config = config_with_effective_min_confidence(
             normalization_config,
             min_confidence,
@@ -681,6 +826,32 @@ class OCRKeywordDetector:
                 "event=ocr_observation_callback_failed error_type=%s",
                 type(exc).__name__,
             )
+
+    def _update_dynamic_end_state(
+        self,
+        callback_result: object,
+        *,
+        is_formal_screen: bool,
+    ) -> None:
+        """Retain bounded callback facts only; this never controls the scan loop."""
+
+        state = self.dynamic_end_state
+        state.ocr_attempt_count += 1
+        if is_formal_screen:
+            state.scan_slot_count = min(8, state.scan_slot_count + 1)
+        if callback_result is None:
+            return
+        record = getattr(callback_result, "record", None)
+        decision = getattr(callback_result, "position_decision", None)
+        saved = getattr(callback_result, "saved", False) is True
+        if not saved or record is None or decision is None:
+            return
+        if is_formal_screen and decision.position_status in ("initial", "changed"):
+            state.unique_position_count = min(8, state.unique_position_count + 1)
+        if decision.position_status in ("initial", "same", "changed"):
+            state.last_comparable_record = record
+            state.last_comparable_record_id = getattr(record, "screen_id", None)
+            state.last_comparable_exact_hash = getattr(record, "exact_hash", None)
 
     def capture_observation(self, scan_number: int) -> ScanObservation:
         started = time.perf_counter()
@@ -807,12 +978,17 @@ class OCRKeywordDetector:
             return DetectionResult(success=True, confirmed_match=False)
 
         observations = []
+        self.dynamic_end_state = DynamicEndState(mode=self.dynamic_end_config.mode)
+        self.last_observation_result = None
         try:
             for scan_number in range(1, self.max_scans + 1):
                 if scan_number > 1:
                     if self.scroll is None:
                         break
                     self.scroll()
+                    self.dynamic_end_state.normal_scroll_count = min(
+                        7, self.dynamic_end_state.normal_scroll_count + 1,
+                    )
                     self.wait(self.settle_seconds)
 
                 if scan_number == 1 and first_observation is not None:
@@ -822,11 +998,15 @@ class OCRKeywordDetector:
                 bind_fingerprint_screen_index(first, scan_number)
                 first = self._match_observation(first, rules)
                 observations.append(first)
-                self._notify_observation(
+                callback_result = self._notify_observation(
                     first,
                     "formal_screen",
                     True,
                     scan_number,
+                )
+                self.last_observation_result = callback_result
+                self._update_dynamic_end_state(
+                    callback_result, is_formal_screen=True,
                 )
                 if first is not first_observation:
                     logger.info(
@@ -843,11 +1023,15 @@ class OCRKeywordDetector:
                 self.wait(self.confirmation_seconds)
                 confirmation = self._observe(scan_number, [first.matched_rule])
                 observations.append(confirmation)
-                self._notify_observation(
+                callback_result = self._notify_observation(
                     confirmation,
-                    "scroll_confirmation",
+                    "rule_confirmation",
                     False,
                     scan_number,
+                )
+                self.last_observation_result = callback_result
+                self._update_dynamic_end_state(
+                    callback_result, is_formal_screen=False,
                 )
                 confirmed = confirmation.matched_rule == first.matched_rule
                 return DetectionResult(

@@ -2,6 +2,7 @@ from dataclasses import FrozenInstanceError, fields, replace
 from datetime import datetime, timezone
 import hashlib
 import random
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -38,6 +39,7 @@ from ocr_detector import (
     build_fingerprint_raw_text,
     build_screen_fingerprint,
     calculate_load_metrics,
+    classify_position,
     compare_screen_fingerprints,
     evaluate_detail_page_load,
     fingerprint_box_bounds,
@@ -79,6 +81,95 @@ class DynamicEndFoundationTests(unittest.TestCase):
         self.assertIsNone(result.dynamic_end_reason)
         self.assertIsNone(result.abort_reason)
         self.assertIsNone(result.interrupt_reason)
+
+
+class PositionClassificationTests(unittest.TestCase):
+    def record(self, screen_id, exact_hash, **fields):
+        values = dict(
+            screen_id=screen_id,
+            exact_hash=exact_hash,
+            fingerprint_version="r03-v1",
+            aggregation_status="not_attempted",
+            uncertain_segment_ids=(),
+            uncertain_segment_count=0,
+            uncertain_char_count=0,
+            aggregation_duplicate_risk=None,
+            aggregation_warning_codes=(),
+            has_effective_new_text=False,
+            similarity_result=None,
+        )
+        values.update(fields)
+        return SimpleNamespace(**values)
+
+    def decide(self, previous, current, **health):
+        return classify_position(
+            previous, current,
+            load_health=health.get("load_health", True),
+            ocr_health=health.get("ocr_health", True),
+            identity_health=health.get("identity_health", True),
+        )
+
+    def test_initial_same_different_and_disabled_r05_r06(self):
+        first = self.record("one", "a" * 64)
+        self.assertEqual(self.decide(None, first).position_status, "initial")
+
+        same = self.decide(first, self.record("two", "a" * 64))
+        self.assertEqual((same.position_status, same.page_change_status), ("same", "same"))
+        self.assertEqual(same.reference_screen_id, "one")
+
+        different = self.decide(first, self.record("three", "b" * 64))
+        self.assertEqual((different.position_status, different.page_change_status), ("changed", "changed"))
+
+    def test_effective_new_and_protected_short_text_are_changed(self):
+        previous = self.record("one", "a" * 64)
+        effective = self.record("two", "a" * 64, has_effective_new_text=True)
+        self.assertEqual(self.decide(previous, effective).position_status, "changed")
+
+        protected = self.record(
+            "three", "a" * 64,
+            similarity_result=SimpleNamespace(
+                effective_new_status="present",
+                has_effective_new_text=True,
+                effective_new_segment_count=1,
+                effective_new_decisions=(SimpleNamespace(
+                    reason="short_text_protected", decision="effective",
+                ),),
+                warning_codes=(),
+            ),
+        )
+        self.assertEqual(self.decide(previous, protected).position_status, "changed")
+
+    def test_possible_or_uncertain_evidence_is_uncertain(self):
+        previous = self.record("one", "a" * 64)
+        possible = self.record(
+            "two", "a" * 64,
+            similarity_result=SimpleNamespace(
+                effective_new_status="possible", comparison_class="uncertain",
+                similarity_status="partial", warning_codes=(),
+            ),
+        )
+        decision = self.decide(previous, possible)
+        self.assertEqual(decision.position_status, "uncertain")
+        self.assertTrue(decision.insufficient_evidence)
+
+    def test_missing_r03_or_health_is_unavailable(self):
+        previous = self.record("one", "a" * 64)
+        cases = (
+            self.record("missing-r03", None),
+            self.record("load", "a" * 64),
+            self.record("ocr", "a" * 64),
+            self.record("identity", "a" * 64),
+        )
+        for current, health in (
+            (cases[0], {}),
+            (cases[1], {"load_health": None}),
+            (cases[2], {"ocr_health": False}),
+            (cases[3], {"identity_health": None}),
+        ):
+            with self.subTest(current=current.screen_id):
+                decision = self.decide(previous, current, **health)
+                self.assertEqual(decision.position_status, "unavailable")
+                self.assertTrue(decision.insufficient_evidence)
 
 
 def render_parameterized_log(call):

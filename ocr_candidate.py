@@ -566,6 +566,19 @@ class CandidateOcrBuilder:
         self._screens.append(record)
         return record
 
+    def replace_latest_screen_record(
+        self,
+        original: OcrScreenRecord,
+        replacement: OcrScreenRecord,
+    ) -> OcrScreenRecord:
+        """Attach additive metadata to the just-built canonical record once."""
+
+        self._require_active()
+        if not self._screens or self._screens[-1] is not original:
+            raise ValueError("only the latest canonical screen record may be replaced")
+        self._screens[-1] = replacement
+        return replacement
+
     def _reference_maps(
         self,
     ) -> Tuple[Dict[str, OcrScreenRecord], Dict[int, str]]:

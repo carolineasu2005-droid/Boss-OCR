@@ -22,7 +22,7 @@ import random
 import math
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 import win32gui
@@ -58,6 +58,7 @@ from ocr_detector import (
     RapidOCRBackend,
     ScanObservation,
     ScreenFingerprint,
+    classify_position,
     compare_screen_fingerprints,
     evaluate_detail_page_load,
 )
@@ -656,7 +657,7 @@ recorded_observation_ids: Dict[int, ScanObservation] = {}
 
 @dataclass(frozen=True)
 class RecordedObservationResult:
-    """One callback result; Change 2 records status without changing control."""
+    """One canonical record/save/classification result for a detector callback."""
 
     record: Optional[object]
     saved: bool
@@ -797,9 +798,49 @@ def _record_ocr_observation_result(
             ),
             confidence_threshold_source="run_manifest",
         )
+        position_decision = None
+        if capture_type == CaptureType.FORMAL_SCREEN and is_formal_screen:
+            canonical_record = record
+            try:
+                load_health, _load_reason = evaluate_detail_page_load(
+                    observation.ocr_box_count,
+                    observation.ocr_text_length,
+                    OCR_BOX_COUNT_THRESHOLD,
+                    OCR_TEXT_LENGTH_THRESHOLD,
+                )
+            except (AttributeError, TypeError, ValueError):
+                load_health = None
+            ocr_health = (
+                getattr(observation, "raw_items", None) is not None
+                and isinstance(getattr(observation, "ocr_box_count", None), int)
+                and isinstance(getattr(observation, "ocr_text_length", None), int)
+            )
+            dynamic_state = getattr(ocr_detector, "dynamic_end_state", None)
+            previous_record = getattr(
+                dynamic_state, "last_comparable_record", None,
+            )
+            position_decision = classify_position(
+                previous_record,
+                record,
+                load_health=load_health,
+                ocr_health=ocr_health,
+                identity_health=(current_candidate_builder is not None),
+            )
+            record = replace(
+                record,
+                dynamic_end_version=DYNAMIC_END_VERSION,
+                position_status=position_decision.position_status,
+                page_change_status=position_decision.page_change_status,
+                reference_screen_id=position_decision.reference_screen_id,
+                is_position_confirmation=False,
+                prediction_reason=position_decision.prediction_reason,
+            )
+            record = current_candidate_builder.replace_latest_screen_record(
+                canonical_record, record,
+            )
         recorded_observation_ids[observation_identity] = observation
         saved = bool(ocr_record_store.save_screen(record))
-        return RecordedObservationResult(record, saved)
+        return RecordedObservationResult(record, saved, position_decision)
     except Exception as exc:
         ocr_record_store.save_error(
             type(exc).__name__,
@@ -3632,13 +3673,6 @@ def run():
                         first_observation = (
                             switch_result.confirmed_observation
                         )
-
-                    record_ocr_observation(
-                        first_observation,
-                        CaptureType.FORMAL_SCREEN,
-                        True,
-                        1,
-                    )
 
                     total_viewed += 1
                     if i == 0:
