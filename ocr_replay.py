@@ -1,4 +1,4 @@
-"""Offline loading and explicit R04 replay without later-stage aggregation."""
+"""Offline loading and pure R04--R07 replay views without source effects."""
 
 from dataclasses import dataclass, replace
 import json
@@ -329,6 +329,232 @@ class CandidateSimilarityReplay:
     rebuilt: Optional[CandidateOcrDocument]
     config_source: str
     issues: Tuple[ReplayIssue, ...] = ()
+
+
+@dataclass(frozen=True)
+class DynamicEndReplayResult:
+    """One R07-only reconstruction from persisted candidate evidence.
+
+    This deliberately reports an offline bottom as *possible* at most.  It
+    does not re-run a confirmation capture and therefore cannot establish the
+    online ``scroll_bottom`` conclusion.
+    """
+
+    candidate_record_id: str
+    position_statuses: Tuple[str, ...]
+    consecutive_no_new_count: int
+    no_new_text_candidate: bool
+    offline_bottom_status: str
+    first_predicted_end_screen: Optional[int]
+    first_predicted_end_reason: Optional[str]
+    prediction_would_miss_content: Optional[bool]
+    prediction_would_miss_rule_match: Optional[bool]
+    prediction_observation_complete: Optional[bool]
+    prediction_evidence_complete: Optional[bool]
+    legacy_rule_completed: bool
+    recorded_dynamic_end_reason: Optional[str]
+    insufficient_evidence: bool
+
+
+_REPLAY_POSITION_STATUSES = frozenset((
+    "initial", "changed", "same", "uncertain", "unavailable",
+))
+
+
+def _replay_enum_value(value: object) -> object:
+    return getattr(value, "value", value)
+
+
+def _replay_has_uncertain_evidence(record: OcrScreenRecord) -> bool:
+    """Inspect existing R05/R06 projections; never calculate them again."""
+
+    aggregation_status = _replay_enum_value(record.aggregation_status)
+    if aggregation_status not in ("not_attempted", "completed"):
+        return True
+    if (
+        record.uncertain_segment_ids
+        or (record.uncertain_segment_count or 0) > 0
+        or (record.uncertain_char_count or 0) > 0
+        or _replay_enum_value(record.aggregation_duplicate_risk) == "elevated"
+    ):
+        return True
+    result = record.similarity_result
+    if result is None:
+        return False
+    if _replay_enum_value(result.effective_new_status) == "possible":
+        return True
+    if _replay_enum_value(result.comparison_class) == "uncertain":
+        return True
+    if _replay_enum_value(result.similarity_status) in (
+        "partial", "failed", "unavailable",
+    ):
+        return True
+    warnings = tuple(result.warning_codes) + tuple(record.aggregation_warning_codes)
+    return any(
+        any(token in str(code).lower() for token in (
+            "possible", "uncertain", "conflict", "mismatch",
+        ))
+        for code in warnings
+    )
+
+
+def _replay_has_effective_new_content(record: OcrScreenRecord) -> bool:
+    """Read only persisted R05/R06 positive evidence, including short text."""
+
+    if record.has_effective_new_text is True:
+        return True
+    result = record.similarity_result
+    if result is None:
+        return False
+    if (
+        result.has_effective_new_text is True
+        or _replay_enum_value(result.effective_new_status) == "present"
+        or (result.effective_new_segment_count or 0) > 0
+    ):
+        return True
+    return any(
+        decision.reason == "short_text_protected"
+        and _replay_enum_value(decision.decision) == "effective"
+        for decision in result.effective_new_decisions
+    )
+
+
+def _replay_is_full_no_new_slot(record: OcrScreenRecord, position: str) -> bool:
+    """The persisted-only form of the frozen full no-new predicate."""
+
+    result = record.similarity_result
+    return (
+        _replay_enum_value(record.capture_type) == "formal_screen"
+        and record.is_formal_screen is True
+        and record.is_position_confirmation is not True
+        and position == "changed"
+        and _replay_enum_value(record.aggregation_status) == "completed"
+        and result is not None
+        and _replay_enum_value(result.similarity_status) == "completed"
+        and _replay_enum_value(result.effective_new_status) == "none"
+        and not _replay_has_uncertain_evidence(record)
+        and not _replay_has_effective_new_content(record)
+    )
+
+
+def replay_dynamic_end(candidate: CandidateOcrDocument) -> DynamicEndReplayResult:
+    """Replay R07 facts from a saved candidate without OCR, UI, or writes.
+
+    The order is exactly ``candidate.screens``.  R07 position metadata is
+    reused when present; an older record without it remains unavailable (apart
+    from the order-only initial screen), rather than being treated as healthy.
+    No R03--R06 algorithm is invoked here.
+    """
+
+    if not isinstance(candidate, CandidateOcrDocument):
+        raise TypeError("candidate must be a CandidateOcrDocument")
+
+    positions: List[str] = []
+    insufficient = False
+    consecutive_no_new_count = 0
+    no_new_text_candidate = False
+    first_prediction_seen = False
+    saw_legacy_rule_after_prediction = False
+    saw_content_after_prediction = False
+
+    for index, record in enumerate(candidate.screens):
+        position = record.position_status
+        if position not in _REPLAY_POSITION_STATUSES:
+            # An old schema has no R07 position health.  The leading record is
+            # still ordered first, but is not evidence for a dynamic end.
+            position = "initial" if index == 0 else "unavailable"
+            insufficient = True
+        positions.append(position)
+
+        if position in ("uncertain", "unavailable"):
+            insufficient = True
+        if _replay_is_full_no_new_slot(record, position):
+            consecutive_no_new_count += 1
+            no_new_text_candidate = (
+                no_new_text_candidate or consecutive_no_new_count >= 2
+            )
+        else:
+            consecutive_no_new_count = 0
+
+        if (
+            candidate.first_predicted_end_screen is not None
+            and record.screen_index is not None
+            and record.screen_index >= candidate.first_predicted_end_screen
+        ):
+            first_prediction_seen = True
+            if record.legacy_match is True:
+                saw_legacy_rule_after_prediction = True
+            if _replay_has_effective_new_content(record):
+                saw_content_after_prediction = True
+
+    legacy_rule_completed = any(
+        record.legacy_match is True for record in candidate.screens
+    )
+    source_abort_reason = candidate.abort_reason or candidate.capture_summary.abort_reason
+    if source_abort_reason is not None or _replay_enum_value(candidate.capture_status) in (
+        "aborted", "interrupted",
+    ):
+        insufficient = True
+
+    prediction_screen = candidate.first_predicted_end_screen
+    prediction_reason = candidate.first_predicted_end_reason
+    if prediction_screen is not None and not first_prediction_seen:
+        insufficient = True
+    if prediction_screen is None:
+        # Missing R07 fields in legacy data are unknown, never a healthy
+        # observation window or a negative miss conclusion.
+        insufficient = True
+
+    content_miss = candidate.prediction_would_miss_content
+    rule_miss = candidate.prediction_would_miss_rule_match
+    observation_complete = candidate.prediction_observation_complete
+    evidence_complete = candidate.prediction_evidence_complete
+    if prediction_screen is None:
+        content_miss = None
+        rule_miss = None
+        observation_complete = None
+        evidence_complete = None
+    elif saw_legacy_rule_after_prediction:
+        rule_miss = True
+        # A rule early stop leaves the later content window incomplete unless
+        # an already persisted positive content observation proves otherwise.
+        content_miss = True if saw_content_after_prediction else None
+    elif saw_content_after_prediction:
+        content_miss = True
+
+    if source_abort_reason is not None:
+        content_miss = None
+        rule_miss = None
+        observation_complete = None
+        evidence_complete = None
+
+    offline_bottom_status = "insufficient_evidence"
+    if (
+        prediction_screen is not None
+        and prediction_reason == "possible_scroll_bottom"
+        and first_prediction_seen
+        and source_abort_reason is None
+    ):
+        offline_bottom_status = "possible_scroll_bottom"
+    else:
+        insufficient = True
+
+    return DynamicEndReplayResult(
+        candidate_record_id=candidate.candidate_record_id,
+        position_statuses=tuple(positions),
+        consecutive_no_new_count=consecutive_no_new_count,
+        no_new_text_candidate=no_new_text_candidate,
+        offline_bottom_status=offline_bottom_status,
+        first_predicted_end_screen=prediction_screen,
+        first_predicted_end_reason=prediction_reason,
+        prediction_would_miss_content=content_miss,
+        prediction_would_miss_rule_match=rule_miss,
+        prediction_observation_complete=observation_complete,
+        prediction_evidence_complete=evidence_complete,
+        legacy_rule_completed=legacy_rule_completed,
+        recorded_dynamic_end_reason=candidate.dynamic_end_reason,
+        insufficient_evidence=insufficient,
+    )
 
 
 class _ReplayContractError(ValueError):

@@ -3,9 +3,12 @@ from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ocr_records import (
     CandidateOcrDocument,
+    AggregationStatus,
+    ComparisonClass,
     CaptureStatus,
     CaptureSummary,
     CaptureType,
@@ -16,6 +19,8 @@ from ocr_records import (
     OcrScreenRecord,
     RunManifest,
     RunStatus,
+    EffectiveNewStatus,
+    SimilarityStatus,
     STORAGE_SCHEMA_VERSION,
     SUPPORTED_DOCUMENT_VERSIONS,
     SUPPORTED_STORAGE_SCHEMA_VERSIONS,
@@ -43,6 +48,7 @@ from ocr_replay import (
     load_ocr_run,
     replay_candidate_aggregation,
     replay_candidate_similarity,
+    replay_dynamic_end,
     replay_screen_normalization,
 )
 from ocr_similarity_sidecar import similarity_statistics, write_similarity_sidecar
@@ -129,6 +135,29 @@ class OcrRunReaderTests(unittest.TestCase):
             capture_status=CaptureStatus.COMPLETED,
             screens=(screen,),
             capture_summary=summary,
+        )
+
+    def make_candidate_for_screens(self, screens, **dynamic_fields):
+        summary = CaptureSummary(
+            actual_screen_count=len(screens),
+            ocr_attempt_count=len(screens),
+            scroll_attempt_count=max(0, len(screens) - 1),
+            scroll_retry_count=0,
+            end_screen_index=len(screens) or None,
+            capture_status=CaptureStatus.COMPLETED,
+            end_reason="existing_flow_completed",
+            abort_reason=None,
+        )
+        return CandidateOcrDocument(
+            run_id="run-replay",
+            candidate_record_id="candidate-r07",
+            sequence_number=1,
+            created_at="2026-07-30T12:00:00+08:00",
+            completed_at="2026-07-30T12:01:00+08:00",
+            capture_status=CaptureStatus.COMPLETED,
+            screens=tuple(screens),
+            capture_summary=summary,
+            **dynamic_fields,
         )
 
     def make_legacy_r04_candidate(self, specifications, candidate_id="candidate-r05"):
@@ -895,6 +924,170 @@ class OcrRunReaderTests(unittest.TestCase):
         self.assertIsNotNone(replay.rebuilt)
         self.assertEqual(replay.rebuilt.storage_schema_version, STORAGE_SCHEMA_VERSION)
         self.assertIsNotNone(replay.rebuilt.similarity_summary)
+
+    def test_dynamic_end_replay_is_candidate_level_pure_and_keeps_prediction_nullables(self):
+        first = replace(
+            self.make_screen("candidate-r07", "r07-1"),
+            screen_index=1,
+            position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        same = replace(
+            self.make_screen("candidate-r07", "r07-2"),
+            screen_index=2,
+            position_status="same",
+            page_change_status="same",
+            reference_screen_id=first.screen_id,
+            dynamic_end_version="r07-v1",
+            prediction_reason="exact_same",
+        )
+        candidate = self.make_candidate_for_screens(
+            (first, same),
+            dynamic_end_mode="shadow",
+            dynamic_end_reason=None,
+            first_predicted_end_screen=2,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_would_miss_content=None,
+            prediction_would_miss_rule_match=None,
+            prediction_observation_complete=None,
+            prediction_evidence_complete=None,
+        )
+        source_before = candidate.to_json()
+
+        replay = replay_dynamic_end(candidate)
+
+        self.assertEqual(replay.position_statuses, ("initial", "same"))
+        self.assertEqual(replay.offline_bottom_status, "possible_scroll_bottom")
+        self.assertIsNone(replay.recorded_dynamic_end_reason)
+        self.assertIsNone(replay.prediction_would_miss_content)
+        self.assertIsNone(replay.prediction_would_miss_rule_match)
+        self.assertEqual(candidate.to_json(), source_before)
+
+    def test_dynamic_end_replay_replays_no_new_and_never_confirms_bottom(self):
+        builder = CandidateOcrBuilder(
+            "run-replay", 1, candidate_record_id="candidate-no-new",
+            created_at="2026-07-30T12:00:00+08:00",
+            aggregation_mode="record", similarity_mode="record",
+        )
+        for index in range(1, 4):
+            screen_id = "no-new-{0}".format(index)
+            item = OCRItem("历史 C++ 内容", 0.95,
+                           ((0, 0), (160, 0), (160, 20), (0, 20)))
+            normalization = normalize_ocr_text((NormalizationBox(
+                "{0}:box".format(screen_id), item.text, item.box, 0,
+                item.confidence,
+            ),))
+            builder.build_screen_record(
+                (item,), capture_type=CaptureType.FORMAL_SCREEN,
+                is_formal_screen=True, screen_index=index, screen_id=screen_id,
+                captured_at="2026-07-30T12:00:0{0}+08:00".format(index),
+                normalization=normalization, ocr_min_confidence=0.85,
+            )
+        source = builder.finalize(
+            CaptureStatus.COMPLETED, end_reason="existing_flow_completed",
+        )
+        # The builder above gives us real R05/R06-shaped records.  Freeze the
+        # persisted result projection expected by the full no-new predicate;
+        # the replay must read it, never recompute it.
+        for index, screen in enumerate(source.screens):
+            object.__setattr__(screen, "dynamic_end_version", "r07-v1")
+            object.__setattr__(
+                screen, "position_status", "initial" if index == 0 else "changed",
+            )
+            if index:
+                result = replace(
+                    screen.similarity_result,
+                    similarity_status=SimilarityStatus.COMPLETED,
+                    effective_new_status=EffectiveNewStatus.NONE,
+                    has_effective_new_text=False,
+                    effective_new_segment_count=0,
+                    effective_new_decisions=(),
+                    comparison_class=ComparisonClass.CHANGED_WITHOUT_EFFECTIVE_NEW,
+                    warning_codes=(),
+                )
+                object.__setattr__(screen, "aggregation_status", AggregationStatus.COMPLETED)
+                object.__setattr__(screen, "similarity_result", result)
+                object.__setattr__(screen, "has_effective_new_text", False)
+                object.__setattr__(screen, "uncertain_segment_ids", ())
+                object.__setattr__(screen, "uncertain_segment_count", 0)
+                object.__setattr__(screen, "uncertain_char_count", 0)
+                object.__setattr__(screen, "aggregation_warning_codes", ())
+                object.__setattr__(screen, "aggregation_duplicate_risk", None)
+        object.__setattr__(source, "dynamic_end_mode", "shadow")
+        candidate = source
+
+        replay = replay_dynamic_end(candidate)
+
+        self.assertTrue(replay.no_new_text_candidate)
+        self.assertGreaterEqual(replay.consecutive_no_new_count, 2)
+        self.assertEqual(replay.offline_bottom_status, "insufficient_evidence")
+        self.assertNotEqual(replay.offline_bottom_status, "scroll_bottom")
+
+    def test_dynamic_end_replay_handles_legacy_rule_store_failure_and_platform_purely(self):
+        first = replace(
+            self.make_screen("candidate-r07", "legacy-1"),
+            screen_index=1,
+            position_status="initial",
+            dynamic_end_version="r07-v1",
+        )
+        confirmation = replace(
+            self.make_screen("candidate-r07", "legacy-2"),
+            screen_index=2,
+            is_formal_screen=False,
+            capture_type=CaptureType.RULE_CONFIRMATION,
+            position_status="same",
+            dynamic_end_version="r07-v1",
+        )
+        object.__setattr__(confirmation, "legacy_match", True)
+        candidate = self.make_candidate_for_screens(
+            (first, confirmation),
+            dynamic_end_mode="shadow",
+            dynamic_end_reason=None,
+            first_predicted_end_screen=1,
+            first_predicted_end_reason="possible_scroll_bottom",
+            prediction_observation_complete=False,
+            prediction_evidence_complete=False,
+        )
+        before = candidate.to_json()
+        with patch("sys.platform", "win32"):
+            windows = replay_dynamic_end(candidate)
+        with patch("sys.platform", "darwin"):
+            macos = replay_dynamic_end(candidate)
+
+        self.assertEqual(windows, macos)
+        self.assertTrue(windows.legacy_rule_completed)
+        self.assertTrue(windows.prediction_would_miss_rule_match)
+        self.assertIsNone(windows.prediction_would_miss_content)
+        self.assertIsNone(windows.recorded_dynamic_end_reason)
+        self.assertEqual(candidate.to_json(), before)
+
+        store_failed = replace(candidate, abort_reason="store_failed")
+        failed_replay = replay_dynamic_end(store_failed)
+        self.assertEqual(failed_replay.offline_bottom_status, "insufficient_evidence")
+        self.assertTrue(failed_replay.insufficient_evidence)
+        self.assertIsNone(failed_replay.prediction_would_miss_content)
+        self.assertIsNone(failed_replay.prediction_would_miss_rule_match)
+
+    def test_dynamic_end_replay_legacy_schema_and_output_do_not_expose_ocr_text(self):
+        private_text = "候选人 13800138000 secret@example.com"
+        screen = replace(
+            self.make_screen("candidate-r07", "private"),
+            raw_text=private_text,
+            raw_boxes=(replace(self.make_screen("candidate-r07", "private").raw_boxes[0], raw_text=private_text),),
+        )
+        raw = self.make_candidate(screen).to_dict()
+        raw["storage_schema_version"] = LEGACY_STORAGE_SCHEMA_VERSION
+        raw["screens"][0]["storage_schema_version"] = LEGACY_STORAGE_SCHEMA_VERSION
+        legacy = CandidateOcrDocument.from_dict(raw)
+
+        replay = replay_dynamic_end(legacy)
+
+        self.assertEqual(replay.position_statuses, ("initial",))
+        self.assertTrue(replay.insufficient_evidence)
+        self.assertIsNone(replay.first_predicted_end_screen)
+        self.assertNotIn(private_text, str(replay))
+        self.assertNotIn("13800138000", str(replay))
+        self.assertNotIn("secret@example.com", str(replay))
 
 
 if __name__ == "__main__":
