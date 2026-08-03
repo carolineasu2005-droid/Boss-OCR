@@ -343,10 +343,11 @@ def validate_capture_outcome(
             raise ValueError("aborted or interrupted captures require abort_reason")
     if (
         status == CaptureStatus.COMPLETED_WITH_LIMIT
-        and end_reason != "max_screen_limit"
+        and end_reason not in ("max_screen_limit", "scroll_bottom", "no_new_text")
     ):
         raise ValueError(
-            "completed_with_limit requires end_reason=max_screen_limit"
+            "completed_with_limit requires end_reason in"
+            " (max_screen_limit, scroll_bottom, no_new_text)"
         )
 
 
