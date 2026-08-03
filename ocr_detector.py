@@ -101,6 +101,99 @@ def _record_has_uncertain_evidence(record: object) -> bool:
     )
 
 
+def _is_benign_duplicate_warning(code: str) -> bool:
+    """Warnings that are normal artifacts of R05 duplicate detection or
+    cross-layer conflict when both R05 and R06 project benign duplicate
+    facts.  They do not represent content-level uncertainty and should
+    not block a ``same`` position classification on identical hashes.
+    """
+    return code in (
+        "screen_aggregation_partial",
+        "r05_partial",
+        "r05_not_attempted",
+        "cross_layer_similarity_conflict",
+        "reference_missing",
+    )
+
+
+def _record_has_blocking_position_uncertainty(
+    record: object,
+    *,
+    exact_same: bool = False,
+) -> bool:
+    """Return True only for content-level evidence that should prevent
+    ``same`` classification.
+
+    When *exact_same* is True, benign R05-partial cascades that are normal
+    artifacts of exact-hash duplicate detection are filtered out.  When
+    *exact_same* is False, the existing ``_record_has_uncertain_evidence``
+    contract is used (the hash already differs, so aggregation-level
+    uncertain is meaningful).
+    """
+
+    status = _enum_value(_record_value(record, "aggregation_status"))
+
+    # R05 FAILED is always blocking.
+    if status == "failed":
+        return True
+
+    if not exact_same:
+        # When the hash already differs, we use the full uncertain-evidence
+        # contract: any aggregation-level PARTIAL / uncertain is meaningful.
+        return _record_has_uncertain_evidence(record)
+
+    # --- exact_same gate below ---
+    # We only reach here when exact hash matches.  At this point the *only*
+    # thing that can override 'same' is genuine evidence ambiguity:
+    # non-benign warning codes, or R06 failure.  Effective-new content
+    # (present, short_text_protected, effective_new_segments) is handled
+    # by the ``changed`` path in ``classify_position`` and must NOT be
+    # treated as blocking here.
+
+    # Aggregation warnings beyond the benign duplicate set.
+    agg_warnings = tuple(
+        _record_value(record, "aggregation_warning_codes", ()) or ()
+    )
+    # screen_aggregation_partial is the expected R05 code for a screen
+    # whose segments could not be confidently matched to the existing
+    # document — normal for a pure duplicate.
+    if any(w != "screen_aggregation_partial" for w in agg_warnings):
+        return True
+
+    result = _record_value(record, "similarity_result")
+    if result is None:
+        return False
+
+    # R06 explicit failure is blocking.
+    sim_status = _enum_value(getattr(result, "similarity_status", None))
+    if sim_status in ("failed", "unavailable"):
+        # When R05 is genuinely not_attempted (e.g. position_confirmation
+        # screens), the unavailable status cascades from that rather than
+        # from a real R06 failure, so it is not blocking.
+        if status == "not_attempted":
+            return False
+        return True
+
+    # R06 warning codes beyond the benign cross-layer cascade set.
+    r06_warnings = tuple(getattr(result, "warning_codes", ()) or ())
+    _benign_r06 = frozenset((
+        "r05_partial",
+        "cross_layer_similarity_conflict",
+        "exact_hash_unavailable",
+    ))
+    if any(w not in _benign_r06 for w in r06_warnings):
+        return True
+
+    # comparison_class == uncertain only when NOT cascaded from partial.
+    if (
+        _enum_value(getattr(result, "comparison_class", None)) == "uncertain"
+        and status != "partial"
+    ):
+        return True
+
+    return False
+
+
 def _record_has_effective_new_content(record: object) -> bool:
     """Return only existing R05/R06 positive evidence, including protected short text."""
 
@@ -120,6 +213,59 @@ def _record_has_effective_new_content(record: object) -> bool:
         and _enum_value(getattr(decision, "decision", None)) == "effective"
         for decision in tuple(getattr(result, "effective_new_decisions", ()) or ())
     )
+
+
+def _record_has_content_level_effective_new(record: object) -> bool:
+    """Like ``_record_has_effective_new_content`` but excludes R06 fallback
+    signals (``has_effective_new_text=True`` on similarity_result when
+    ``effective_new_status`` is only ``possible``).  This prevents the benign
+    R05-partial -> R06-fallback cascade from being mistaken for real
+    effective-new content in position classification.
+
+    The top-level ``has_effective_new_text`` record field is also checked
+    because it is set from R05 projection which may itself flag duplicates
+    as ``new_text``.  When both ``effective_new_status`` is ``possible``
+    and ``effective_new_segment_count`` is 0, the aggregate signal is a
+    R06 fallback, not a genuine content-level finding.
+    """
+    result = _record_value(record, "similarity_result")
+
+    # Short-text-protected is always real regardless of other signals.
+    if result is not None and any(
+        getattr(d, "reason", None) == "short_text_protected"
+        and _enum_value(getattr(d, "decision", None)) == "effective"
+        for d in tuple(getattr(result, "effective_new_decisions", ()) or ())
+    ):
+        return True
+
+    # effective_new_status == present is a real signal.
+    if result is not None and _enum_value(
+        getattr(result, "effective_new_status", None)
+    ) == "present":
+        return True
+
+    # Non-zero effective_new_segment_count is a real signal.
+    if (getattr(result, "effective_new_segment_count", None) or 0) > 0:
+        return True
+
+    # Top-level record field: treat as real only when it does NOT come
+    # from the R06 fallback cascade.
+    if _record_value(record, "has_effective_new_text") is True:
+        # If R06 says 'possible' with 0 segments, the top-level True
+        # is a fallback from cross-layer conflict — not real content.
+        if result is not None:
+            en_status = _enum_value(
+                getattr(result, "effective_new_status", None)
+            )
+            if (
+                en_status == "possible"
+                and (getattr(result, "effective_new_segment_count", None) or 0)
+                == 0
+            ):
+                return False
+        return True
+
+    return False
 
 
 def classify_position(
@@ -156,20 +302,23 @@ def classify_position(
 
     exact_same = previous_hash == current_hash
     page_change_status = "same" if exact_same else "changed"
-    if _record_has_uncertain_evidence(current_record):
+
+    if _record_has_blocking_position_uncertainty(
+        current_record, exact_same=exact_same,
+    ):
         return PositionDecision(
             "uncertain", page_change_status, reference_screen_id,
             "position_uncertain", True,
         )
 
-    if exact_same and not _record_has_effective_new_content(current_record):
+    if exact_same and not _record_has_content_level_effective_new(current_record):
         return PositionDecision(
             "same", "same", reference_screen_id, "exact_same",
         )
 
     return PositionDecision(
         "changed", page_change_status, reference_screen_id,
-        "effective_new_content" if _record_has_effective_new_content(current_record) else "exact_different",
+        "effective_new_content" if _record_has_content_level_effective_new(current_record) else "exact_different",
     )
 
 
@@ -955,7 +1104,7 @@ class OCRKeywordDetector:
             return
 
         if has_prediction and state.scan_slot_count > state.first_predicted_end_screen:
-            if _record_has_effective_new_content(record):
+            if _record_has_content_level_effective_new(record):
                 analysis.saw_effective_new_content = True
             if not self._has_complete_content_evidence(record):
                 analysis.content_evidence_complete = False
