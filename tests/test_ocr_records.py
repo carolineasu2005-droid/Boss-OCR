@@ -8,6 +8,8 @@ from ocr_records import (
     DOCUMENT_VERSION,
     DocumentBuildStatus,
     ComparisonClass,
+    EffectiveDecision,
+    EffectiveNewDecision,
     EffectiveNewStatus,
     OcrSimilarityResult,
     ReferenceSource,
@@ -535,6 +537,32 @@ class OcrRecordModelTests(unittest.TestCase):
                 new_text_ratio=0.0, uncertain_ratio_numerator=0,
                 uncertain_ratio_denominator=1, uncertain_ratio=0.1,
             )
+
+    def test_possible_effective_new_requires_zero_confirmed_and_false_boolean(self):
+        decision = EffectiveNewDecision(
+            "screen:line:0",
+            "uncertain",
+            EffectiveDecision.UNCERTAIN,
+            "source_uncertain",
+            ("r05_uncertain",),
+        )
+        possible = OcrSimilarityResult(
+            similarity_status=SimilarityStatus.PARTIAL,
+            effective_new_status=EffectiveNewStatus.POSSIBLE,
+            effective_new_decisions=(decision,),
+            effective_new_segment_count=0,
+            ineffective_new_segment_count=0,
+            possible_new_segment_count=1,
+            effective_new_char_count=0,
+            possible_new_char_count=8,
+            has_effective_new_text=False,
+            comparison_class=ComparisonClass.UNCERTAIN,
+        )
+
+        self.assertFalse(possible.has_effective_new_text)
+        self.assertEqual(possible.effective_new_segment_count, 0)
+        with self.assertRaisesRegex(ValueError, "confirmed segments"):
+            replace(possible, has_effective_new_text=True)
 
     def test_r06_manifest_record_identity_and_required_keys(self):
         normalization_snapshot = canonical_normalization_config(DEFAULT_OCR_NORMALIZATION_CONFIG)

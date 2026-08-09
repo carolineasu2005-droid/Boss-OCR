@@ -57,6 +57,24 @@ CANDIDATES_NAME = "candidates.jsonl"
 ERRORS_NAME = "errors.jsonl"
 DEFAULT_CONSECUTIVE_FAILURE_LIMIT = 3
 RULE_EVALUATION_MODE_LEGACY_SHADOW = "legacy_shadow"
+_SAFE_DIAGNOSTIC_TOKEN = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_FAILURE_STAGES = frozenset({
+    "screen_record_validation",
+    "position_classification",
+    "store_screen",
+    "candidate_validation",
+    "store_candidate",
+    "r05_projection",
+    "r06_projection",
+})
+_SAFE_DIAGNOSTIC_MESSAGES = frozenset({
+    "aggregation segment classifications are invalid",
+    "document occurrence screen is invalid",
+    "similarity projection does not match nested result",
+    "effective-new boolean does not match confirmed segments",
+    "validation failed",
+    "operation failed",
+})
 
 
 class ScreenManifestIdentityMismatchError(ValueError):
@@ -348,11 +366,24 @@ class JsonlOcrRecordStore:
             "path",
             "capture_type",
         }
-        return {
+        safe = {
             key: to_json_compatible(value)
             for key, value in context.items()
             if key in allowed
         }
+        failure_stage = context.get("failure_stage")
+        if failure_stage in _SAFE_FAILURE_STAGES:
+            safe["failure_stage"] = failure_stage
+        validation_code = context.get("validation_code")
+        if (
+            isinstance(validation_code, str)
+            and _SAFE_DIAGNOSTIC_TOKEN.fullmatch(validation_code) is not None
+        ):
+            safe["validation_code"] = validation_code
+        sanitized_message = context.get("sanitized_error_message")
+        if sanitized_message in _SAFE_DIAGNOSTIC_MESSAGES:
+            safe["sanitized_error_message"] = sanitized_message
+        return safe
 
     def _error_record(
         self,

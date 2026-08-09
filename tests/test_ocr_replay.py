@@ -166,6 +166,7 @@ class OcrRunReaderTests(unittest.TestCase):
         builder = CandidateOcrBuilder(
             "run-replay", 1, candidate_record_id=candidate_id,
             created_at="2026-07-30T12:00:00+08:00",
+            aggregation_mode="disabled", similarity_mode="disabled",
         )
         for position, (screen_id, screen_index, text) in enumerate(specifications):
             item = OCRItem(
@@ -250,6 +251,7 @@ class OcrRunReaderTests(unittest.TestCase):
         builder = CandidateOcrBuilder(
             "run-replay", 1, candidate_record_id="candidate-1",
             created_at="2026-07-30T12:00:00+08:00", aggregation_mode="record",
+            similarity_mode="disabled",
         )
         builder.add_screen(source)
         candidate = builder.finalize(
@@ -1001,6 +1003,10 @@ class OcrRunReaderTests(unittest.TestCase):
                     effective_new_status=EffectiveNewStatus.NONE,
                     has_effective_new_text=False,
                     effective_new_segment_count=0,
+                    ineffective_new_segment_count=0,
+                    possible_new_segment_count=0,
+                    effective_new_char_count=0,
+                    possible_new_char_count=0,
                     effective_new_decisions=(),
                     comparison_class=ComparisonClass.CHANGED_WITHOUT_EFFECTIVE_NEW,
                     warning_codes=(),

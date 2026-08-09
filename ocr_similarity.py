@@ -36,7 +36,7 @@ from ocr_normalization import protect_comparison_tokens
 SIMILARITY_VERSION = "r06-v1"
 SIMILARITY_CONFIG_VERSION = "r06-config-v1"
 BUSINESS_SHORT_TERMS_VERSION = "r06-business-short-v1"
-R06_SIMILARITY_MODE = "disabled"
+R06_SIMILARITY_MODE = "record"
 R06_COMPAT_SCHEMA_VERSIONS = (
     R06_STORAGE_SCHEMA_VERSION,
     STORAGE_SCHEMA_VERSION,
@@ -450,7 +450,12 @@ def compute_r05_accounting(
         any(not isinstance(identifier, str) for identifier in grouped_ids)
         or len(set(grouped_ids)) != len(grouped_ids)
         or set(grouped_ids) != set(segment_ids)
-        or grouped_ids != tuple(identifier for identifier in segment_ids if identifier in set(grouped_ids))
+        or any(
+            group != tuple(
+                identifier for identifier in segment_ids if identifier in set(group)
+            )
+            for group in groups
+        )
     ):
         return _unverifiable_accounting(*warnings, "segment_partition_invalid")
 
@@ -636,6 +641,17 @@ class CandidateSimilarityEvaluator:
             if boxes:
                 self._by_text.setdefault(segment.comparison_text, []).append((record.screen_id, boxes[0]))
 
+    def fork(self) -> "CandidateSimilarityEvaluator":
+        """Copy mutable candidate indexes while sharing frozen OCR records."""
+
+        clone = object.__new__(type(self))
+        clone.__dict__ = self.__dict__.copy()
+        clone._formal = list(self._formal)
+        clone._by_text = {
+            key: list(values) for key, values in self._by_text.items()
+        }
+        return clone
+
     def ui_noise(self, record: OcrScreenRecord, segment_id: str, protected: bool) -> Tuple[bool, bool]:
         """Return (proved_noise, evidence_insufficient), using exact-text index only."""
         segment, boxes = _segment_source_boxes(record, segment_id)
@@ -696,17 +712,26 @@ class CandidateSimilarityEvaluator:
             if resolution.status == ReferenceResolutionStatus.RESOLVED
             else None
         )
-        # Include the current formal screen in the bounded exact-text index
-        # before applying UI evidence.  It is never made visible to another
-        # candidate and is cleared by the builder on every exit path.
-        self.add_screen(current)
-        return evaluate_screen_similarity(
-            current,
-            reference,
-            resolution,
-            self,
-            self._config,
-        )
+        # Include the current formal screen while evaluating its UI evidence,
+        # but publish that state only when the one R06 pass completes.  A
+        # failed pass must not influence a later screen.
+        formal_before = list(self._formal)
+        by_text_before = {
+            key: list(values) for key, values in self._by_text.items()
+        }
+        try:
+            self.add_screen(current)
+            return evaluate_screen_similarity(
+                current,
+                reference,
+                resolution,
+                self,
+                self._config,
+            )
+        except Exception:
+            self._formal = formal_before
+            self._by_text = by_text_before
+            raise
 
 
 def _result_identity(config: OcrSimilarityConfig) -> dict[str, Optional[str]]:
@@ -904,7 +929,7 @@ def evaluate_effective_new(
     possible = tuple(item for item in decisions if item.decision == EffectiveDecision.UNCERTAIN)
     status = EffectiveNewStatus.PRESENT if effective else EffectiveNewStatus.POSSIBLE if possible else EffectiveNewStatus.NONE
     chars = lambda items: sum(aggregation_char_count(by_id[item.segment_id].comparison_text) for item in items)
-    return EffectiveNewEvaluation(status, tuple(decisions), len(effective), len(ineffective), len(possible), chars(effective), chars(possible), status != EffectiveNewStatus.NONE, _warning_codes(*warnings))
+    return EffectiveNewEvaluation(status, tuple(decisions), len(effective), len(ineffective), len(possible), chars(effective), chars(possible), bool(effective), _warning_codes(*warnings))
 
 
 def apply_effective_new(result: OcrSimilarityResult, current: OcrScreenRecord, evaluation: EffectiveNewEvaluation, *, reference: Optional[OcrScreenRecord] = None, config: OcrSimilarityConfig = DEFAULT_OCR_SIMILARITY_CONFIG) -> OcrSimilarityResult:

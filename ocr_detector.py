@@ -882,6 +882,16 @@ class PositionConfirmationResult:
     promoted_slot: bool = False
 
 
+@dataclass(frozen=True)
+class ObservationCallbackFailure:
+    """OCR-free evidence that the callback itself raised unexpectedly."""
+
+    record: Optional[object] = None
+    saved: bool = False
+    position_decision: Optional[PositionDecision] = None
+    failure_reason: str = "unexpected_error"
+
+
 class MSSScreenCapture:
     """Capture only physical pixels visible inside the selected rectangle."""
 
@@ -1021,6 +1031,7 @@ class OCRKeywordDetector:
                 "event=ocr_observation_callback_failed error_type=%s",
                 type(exc).__name__,
             )
+            return ObservationCallbackFailure()
 
     def _update_dynamic_end_state(
         self,
@@ -1215,6 +1226,13 @@ class OCRKeywordDetector:
     def _callback_failure_reason(callback_result: object) -> Optional[str]:
         if callback_result is None:
             return "position_unresolved"
+        explicit_reason = getattr(callback_result, "failure_reason", None)
+        if explicit_reason in (
+            "load_failed", "switch_failed", "scroll_failed", "ocr_failed",
+            "focus_restore_failed", "position_unresolved", "store_failed",
+            "unexpected_error",
+        ):
+            return explicit_reason
         if getattr(callback_result, "saved", False) is not True:
             return "store_failed"
         decision = getattr(callback_result, "position_decision", None)
@@ -1239,6 +1257,13 @@ class OCRKeywordDetector:
 
         if callback_result is None:
             return "position_unresolved"
+        explicit_reason = getattr(callback_result, "failure_reason", None)
+        if explicit_reason in (
+            "load_failed", "switch_failed", "scroll_failed", "ocr_failed",
+            "focus_restore_failed", "position_unresolved", "store_failed",
+            "unexpected_error",
+        ):
+            return explicit_reason
         if getattr(callback_result, "saved", False) is not True:
             return "store_failed"
         if getattr(callback_result, "load_health", None) is not True:

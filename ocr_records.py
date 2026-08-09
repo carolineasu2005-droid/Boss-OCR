@@ -706,6 +706,61 @@ class OcrSimilarityResult(JsonRecordMixin):
                     raise ValueError("similarity accounting ratio is invalid")
             if self.current_effective_char_count > 0 and abs(sum(item[2] for item in accounting_ratios) - 1.0) > 1e-12:
                 raise ValueError("similarity accounting ratios do not reconcile")
+        effective_counts = (
+            self.effective_new_segment_count,
+            self.ineffective_new_segment_count,
+            self.possible_new_segment_count,
+            self.effective_new_char_count,
+            self.possible_new_char_count,
+        )
+        if self.effective_new_status == EffectiveNewStatus.UNAVAILABLE:
+            if (
+                self.effective_new_decisions
+                or any(value is not None for value in effective_counts)
+                or self.has_effective_new_text is not None
+            ):
+                raise ValueError(
+                    "unavailable effective-new status has derived fields"
+                )
+        else:
+            if (
+                any(not _is_non_negative_int(value) for value in effective_counts)
+                or not isinstance(self.has_effective_new_text, bool)
+            ):
+                raise ValueError("effective-new counts or boolean are invalid")
+            decision_counts = {
+                decision: sum(
+                    item.decision == decision
+                    for item in self.effective_new_decisions
+                )
+                for decision in EffectiveDecision
+            }
+            if (
+                decision_counts[EffectiveDecision.EFFECTIVE]
+                != self.effective_new_segment_count
+                or decision_counts[EffectiveDecision.INEFFECTIVE]
+                != self.ineffective_new_segment_count
+                or decision_counts[EffectiveDecision.UNCERTAIN]
+                != self.possible_new_segment_count
+            ):
+                raise ValueError(
+                    "effective-new decision counts do not reconcile"
+                )
+            expected_status = (
+                EffectiveNewStatus.PRESENT
+                if self.effective_new_segment_count > 0
+                else EffectiveNewStatus.POSSIBLE
+                if self.possible_new_segment_count > 0
+                else EffectiveNewStatus.NONE
+            )
+            if self.effective_new_status != expected_status:
+                raise ValueError("effective-new status does not match counts")
+            if self.has_effective_new_text != (
+                self.effective_new_segment_count > 0
+            ):
+                raise ValueError(
+                    "effective-new boolean does not match confirmed segments"
+                )
         if self.similarity_status == SimilarityStatus.NOT_ATTEMPTED:
             payload = tuple(getattr(self, item.name) for item in fields(self)[1:])
             allowed = (ReferenceSource.NONE, EffectiveNewStatus.UNAVAILABLE, ComparisonClass.EMPTY_OR_UNAVAILABLE, (), (), None, None, None, ())
@@ -1473,15 +1528,28 @@ class OcrScreenRecord(JsonRecordMixin):
         if self.normalization_status != NormalizationStatus.COMPLETED:
             raise ValueError("successful aggregation requires completed normalization")
         segment_by_id = {segment.segment_id: segment for segment in self.segments}
-        classified = self.matched_segment_ids + self.new_segment_ids + self.uncertain_segment_ids
+        classification_groups = (
+            self.matched_segment_ids,
+            self.new_segment_ids,
+            self.uncertain_segment_ids,
+        )
+        classified = tuple(
+            identifier
+            for group in classification_groups
+            for identifier in group
+        )
         if (
             len(classified) != len(set(classified))
             or any(identifier not in segment_by_id for identifier in classified)
-            or classified != tuple(
-                segment.segment_id for segment in self.segments
-                if segment.segment_id in classified
-            )
             or set(classified) != set(segment_by_id)
+            or any(
+                group != tuple(
+                    segment.segment_id
+                    for segment in self.segments
+                    if segment.segment_id in set(group)
+                )
+                for group in classification_groups
+            )
         ):
             raise ValueError("aggregation segment classifications are invalid")
         evidence_ids = set()

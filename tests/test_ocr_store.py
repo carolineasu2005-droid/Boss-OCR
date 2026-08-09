@@ -647,6 +647,7 @@ class JsonlOcrRecordStoreTests(unittest.TestCase):
                 "run-test", 1, candidate_record_id="candidate-test",
                 created_at="2026-07-30T12:00:00+08:00",
                 aggregation_mode="record",
+                similarity_mode="disabled",
             )
             screen = builder.build_screen_record(
                 (item,), capture_type=CaptureType.FORMAL_SCREEN,
@@ -681,6 +682,7 @@ class JsonlOcrRecordStoreTests(unittest.TestCase):
             builder = CandidateOcrBuilder(
                 "run-test", 1, candidate_record_id="candidate-test",
                 created_at="2026-07-30T12:00:00+08:00", aggregation_mode="record",
+                similarity_mode="disabled",
             )
             screen = builder.build_screen_record(
                 (), capture_type=CaptureType.LOAD_CHECK, is_formal_screen=False,
@@ -821,6 +823,11 @@ class JsonlOcrRecordStoreTests(unittest.TestCase):
                 "assemble_candidate",
                 {
                     "candidate_record_id": "candidate-test",
+                    "failure_stage": "screen_record_validation",
+                    "validation_code": "r05_segment_partition_invalid",
+                    "sanitized_error_message": (
+                        "aggregation segment classifications are invalid"
+                    ),
                     "raw_text": "should-not-be-stored",
                     "email": "private@example.test",
                 },
@@ -831,8 +838,27 @@ class JsonlOcrRecordStoreTests(unittest.TestCase):
                 store.errors_path.read_text(encoding="utf-8").strip()
             )
             self.assertEqual(
-                record["context"], {"candidate_record_id": "candidate-test"}
+                record["context"], {
+                    "candidate_record_id": "candidate-test",
+                    "failure_stage": "screen_record_validation",
+                    "validation_code": "r05_segment_partition_invalid",
+                    "sanitized_error_message": (
+                        "aggregation segment classifications are invalid"
+                    ),
+                }
             )
+
+            self.assertNotIn("should-not-be-stored", json.dumps(record))
+            self.assertNotIn("private@example.test", json.dumps(record))
+
+    def test_error_context_rejects_unapproved_diagnostic_message(self):
+        safe = JsonlOcrRecordStore._safe_context({
+            "failure_stage": "private stage",
+            "validation_code": "INVALID PRIVATE CODE",
+            "sanitized_error_message": "private OCR body",
+        })
+
+        self.assertEqual(safe, {})
 
     def test_screen_manifest_identity_mismatch_is_rejected_without_partial_write(self):
         with tempfile.TemporaryDirectory() as temporary:

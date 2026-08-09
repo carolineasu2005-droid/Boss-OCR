@@ -243,6 +243,106 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
         self.assertFalse(failed.saved)
         self.assertEqual(len(failing_store.screens), 1)
 
+    def test_failed_screen_is_discarded_and_candidate_still_finalizes_once(self):
+        class RejectSecondScreenStore(FakeStore):
+            def __init__(self):
+                super().__init__()
+                self.screen_attempts = []
+
+            def save_screen(self, record):
+                self.screen_attempts.append(record)
+                if len(self.screen_attempts) == 2:
+                    return False
+                self.screens.append(record)
+                return True
+
+        store = RejectSecondScreenStore()
+        builder = self.start_builder(store)
+        first_observation = self.observation("第一屏成功保存的合成内容 Python")
+        failed_observation = self.observation("第二屏技术保存失败的合成内容 C++")
+
+        first = simple_brush.record_detection_observation(
+            first_observation, CaptureType.FORMAL_SCREEN, True, 1,
+        )
+        failed = simple_brush.record_detection_observation(
+            failed_observation, CaptureType.FORMAL_SCREEN, True, 2,
+        )
+        duplicate = simple_brush.record_detection_observation(
+            failed_observation, CaptureType.FORMAL_SCREEN, True, 2,
+        )
+
+        self.assertTrue(first.saved)
+        self.assertFalse(failed.saved)
+        self.assertFalse(duplicate.saved)
+        self.assertEqual(len(store.screen_attempts), 2)
+        self.assertEqual(builder.retained_screen_count, 1)
+
+        document = simple_brush.finalize_current_candidate_recording(
+            CaptureStatus.ABORTED, None, "store_failed",
+        )
+
+        self.assertEqual(len(store.candidates), 1)
+        self.assertIs(store.candidates[0], document)
+        self.assertEqual(document.capture_status, CaptureStatus.ABORTED)
+        self.assertEqual(document.capture_summary.abort_reason, "store_failed")
+        self.assertEqual(document.screens, (store.screens[0],))
+        self.assertEqual(
+            {
+                occurrence.source_screen_id
+                for segment in document.document_segments
+                for occurrence in segment.source_occurrences
+            },
+            {first.record.screen_id},
+        )
+        self.assertNotEqual(failed.record.screen_id, first.record.screen_id)
+        self.assertEqual(
+            document.candidate_record_id,
+            store.screens[0].candidate_record_id,
+        )
+        self.assertEqual(
+            document.candidate_record_id,
+            builder.candidate_record_id,
+        )
+        self.assertTrue(builder.finalized)
+
+    def test_record_validation_error_writes_only_sanitized_diagnostics(self):
+        store = FakeStore()
+        builder = self.start_builder(store)
+        private_text = "PRIVATE OCR BODY MUST NOT APPEAR"
+
+        with patch.object(
+            builder,
+            "build_screen_record",
+            side_effect=ValueError(
+                "aggregation segment classifications are invalid"
+            ),
+        ):
+            result = simple_brush.record_detection_observation(
+                self.observation(private_text),
+                CaptureType.FORMAL_SCREEN,
+                True,
+                2,
+            )
+
+        self.assertFalse(result.saved)
+        self.assertEqual(result.failure_stage, "screen_record_validation")
+        self.assertEqual(
+            result.validation_code, "r05_segment_partition_invalid",
+        )
+        self.assertEqual(len(store.errors), 1)
+        error_type, operation, context = store.errors[0]
+        self.assertEqual(error_type, "ValueError")
+        self.assertEqual(operation, "record_ocr_observation")
+        self.assertEqual(
+            context["failure_stage"], "screen_record_validation",
+        )
+        self.assertEqual(
+            context["sanitized_error_message"],
+            "aggregation segment classifications are invalid",
+        )
+        self.assertNotIn(private_text, repr(context))
+        self.assertEqual(builder.retained_screen_count, 0)
+
     def test_formal_slots_build_classify_and_save_one_canonical_record_once(self):
         store = FakeStore()
         builder = self.start_builder(store)
@@ -469,6 +569,107 @@ class Stage0MainFlowIntegrationTests(unittest.TestCase):
             simple_brush.candidate_capture_status(result),
             (CaptureStatus.COMPLETED_WITH_LIMIT, "scroll_bottom"),
         )
+
+    def test_full_scroll_bottom_finalizes_completed_with_limit_candidate(self):
+        same_text = "Full 配置滚动到底的合成候选人内容" * 3
+        store, _capture, _scroll, _wait, _restore, _detector, result = (
+            self._run_recovery_detector(
+                mode="full", texts=(same_text,) * 3, max_scans=3,
+            )
+        )
+        status, end_reason = simple_brush.candidate_capture_status(result)
+        document = simple_brush.finalize_current_candidate_recording(
+            status, end_reason, detection_result=result,
+        )
+
+        self.assertEqual(status, CaptureStatus.COMPLETED_WITH_LIMIT)
+        self.assertEqual(end_reason, "scroll_bottom")
+        self.assertEqual(document.capture_status, CaptureStatus.COMPLETED_WITH_LIMIT)
+        self.assertEqual(document.dynamic_end_mode, "full")
+        self.assertEqual(document.dynamic_end_reason, "scroll_bottom")
+        self.assertEqual(len(document.screens), 3)
+        self.assertEqual(
+            sum(screen.is_position_confirmation is True for screen in document.screens),
+            1,
+        )
+        self.assertTrue(all(
+            screen.candidate_record_id == document.candidate_record_id
+            for screen in store.screens
+        ))
+        self.assertEqual(store.candidates, [document])
+
+    def test_full_two_healthy_changed_no_new_screens_finalize_candidate(self):
+        base_segments = tuple(
+            "合成历史片段 {0}，长度足够用于稳定边界匹配".format(index) * 2
+            for index in range(8)
+        )
+        pages = (base_segments, base_segments[1:], base_segments[2:])
+
+        class SegmentBackend:
+            def __init__(self, values):
+                self.values = values
+                self.calls = 0
+
+            def recognize(self, _image):
+                values = self.values[self.calls]
+                self.calls += 1
+                return tuple(
+                    OCRItem(
+                        text, 0.99,
+                        ((0, index * 30), (240, index * 30),
+                         (240, index * 30 + 20), (0, index * 30 + 20)),
+                    )
+                    for index, text in enumerate(values)
+                )
+
+        store = FakeStore()
+        self.start_builder(store)
+        backend = SegmentBackend(pages)
+        scroll = Mock()
+        detector = OCRKeywordDetector(
+            backend=backend,
+            capture=FakeCapture(),
+            region=Mock(),
+            max_scans=8,
+            scroll=scroll,
+            wait=Mock(),
+            observation_callback=simple_brush.record_detection_observation,
+            dynamic_end_config=DynamicEndConfig(mode="full"),
+            restore_focus=Mock(return_value=True),
+        )
+        simple_brush.ocr_detector = detector
+
+        result = detector.detect(simple_brush.parse_keyword_rules('"不存在"'))
+        status, end_reason = simple_brush.candidate_capture_status(result)
+        document = simple_brush.finalize_current_candidate_recording(
+            status, end_reason, detection_result=result,
+        )
+
+        self.assertEqual(backend.calls, 3)
+        self.assertEqual(scroll.call_count, 2)
+        self.assertEqual(result.dynamic_end_reason, "no_new_text")
+        self.assertEqual(status, CaptureStatus.COMPLETED_WITH_LIMIT)
+        self.assertEqual(end_reason, "no_new_text")
+        self.assertEqual(
+            [screen.position_status for screen in document.screens],
+            ["initial", "changed", "changed"],
+        )
+        for screen in document.screens[1:]:
+            self.assertEqual(screen.aggregation_status.value, "completed")
+            self.assertEqual(
+                screen.similarity_result.similarity_status.value, "completed",
+            )
+            self.assertEqual(
+                screen.similarity_result.effective_new_status.value, "none",
+            )
+            self.assertFalse(screen.similarity_result.has_effective_new_text)
+            self.assertEqual(screen.similarity_result.effective_new_segment_count, 0)
+            self.assertEqual(screen.similarity_result.possible_new_segment_count, 0)
+            self.assertEqual(screen.uncertain_segment_ids, ())
+        self.assertEqual(document.dynamic_end_mode, "full")
+        self.assertEqual(document.dynamic_end_reason, "no_new_text")
+        self.assertEqual(document.capture_status, CaptureStatus.COMPLETED_WITH_LIMIT)
+        self.assertEqual(store.candidates, [document])
 
     def test_confirmation_store_failure_is_not_a_bottom_candidate_or_retry(self):
         same_text = "足够长的同一视觉位置内容用于保持加载健康" * 2

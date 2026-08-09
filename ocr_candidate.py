@@ -1,6 +1,6 @@
 """Current-candidate-only assembly for stage-0 OCR documents."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 import logging
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
@@ -68,7 +68,17 @@ class CandidateBuilderFinalizedError(RuntimeError):
 
 
 Timestamp = Union[str, datetime]
-R05_AGGREGATION_MODE = "disabled"
+R05_AGGREGATION_MODE = "record"
+
+
+@dataclass
+class _PendingScreenBuild:
+    """Validated one-pass result awaiting its sole Store outcome."""
+
+    record: OcrScreenRecord
+    aggregator: Optional[CandidateDocumentAggregator]
+    similarity_evaluator: Optional[CandidateSimilarityEvaluator]
+    attempts: Dict[Tuple[str, Optional[int]], int]
 
 
 def _timestamp_text(value: Optional[Timestamp]) -> str:
@@ -326,6 +336,7 @@ class CandidateOcrBuilder:
             else None
         )
         self._attempts: Dict[Tuple[str, Optional[int]], int] = {}
+        self._pending_screen_build: Optional[_PendingScreenBuild] = None
         self._finalized = False
 
     @property
@@ -347,6 +358,7 @@ class CandidateOcrBuilder:
 
         self._screens.clear()
         self._attempts.clear()
+        self._pending_screen_build = None
         self._aggregator = None
         if self._similarity_evaluator is not None:
             self._similarity_evaluator.clear()
@@ -417,6 +429,71 @@ class CandidateOcrBuilder:
         self._attempts[key] = next_value
         return next_value
 
+    def _working_screen_state(self):
+        """Fork bounded R05/R06 state without changing committed evidence."""
+
+        if self._pending_screen_build is not None:
+            raise ValueError("pending screen build must be resolved")
+        return (
+            self._aggregator.fork() if self._aggregator is not None else None,
+            (
+                self._similarity_evaluator.fork()
+                if self._similarity_evaluator is not None else None
+            ),
+            dict(self._attempts),
+        )
+
+    def _working_attempt_index(
+        self,
+        attempts: Dict[Tuple[str, Optional[int]], int],
+        capture_type: CaptureType,
+        screen_index: Optional[int],
+    ) -> int:
+        key = self._attempt_key(capture_type, screen_index)
+        value = attempts.get(key, 0) + 1
+        attempts[key] = value
+        return value
+
+    def _commit_screen_state(
+        self,
+        record: OcrScreenRecord,
+        aggregator: Optional[CandidateDocumentAggregator],
+        similarity_evaluator: Optional[CandidateSimilarityEvaluator],
+        attempts: Dict[Tuple[str, Optional[int]], int],
+    ) -> OcrScreenRecord:
+        self._aggregator = aggregator
+        self._similarity_evaluator = similarity_evaluator
+        self._attempts = attempts
+        self._screens.append(record)
+        return record
+
+    def commit_screen_record(self, record: OcrScreenRecord) -> OcrScreenRecord:
+        """Commit one validated record only after its sole Store save succeeds."""
+
+        self._require_active()
+        pending = self._pending_screen_build
+        if pending is None or pending.record is not record:
+            raise ValueError("screen record is not the pending build")
+        self._pending_screen_build = None
+        return self._commit_screen_state(
+            pending.record,
+            pending.aggregator,
+            pending.similarity_evaluator,
+            pending.attempts,
+        )
+
+    def discard_screen_record(self, record: Optional[OcrScreenRecord] = None) -> bool:
+        """Discard an unsaved build without rerunning or compensating R05/R06."""
+
+        self._require_active()
+        pending = self._pending_screen_build
+        if pending is None:
+            return False
+        if record is not None and pending.record is not record:
+            raise ValueError("screen record is not the pending build")
+        self._pending_screen_build = None
+        return True
+
     def build_screen_record(
         self,
         raw_items: Iterable[OCRItem],
@@ -433,10 +510,13 @@ class CandidateOcrBuilder:
         confidence_threshold_source: str = "run_manifest",
         rule_comparison: Optional[Any] = None,
         explicit_reference_screen_id: Optional[str] = None,
+        defer_commit: bool = False,
     ) -> OcrScreenRecord:
-        """Build and retain one evidence record in engine-return order."""
+        """Build one record; optionally await its sole Store outcome."""
 
         self._require_active()
+        if not isinstance(defer_commit, bool):
+            raise TypeError("defer_commit must be a boolean")
         capture_type = (
             capture_type
             if isinstance(capture_type, CaptureType)
@@ -532,12 +612,19 @@ class CandidateOcrBuilder:
         projected_fields = dict(normalization_fields)
         projected_fields.update(rule_comparison_fields)
 
+        (
+            working_aggregator,
+            working_similarity_evaluator,
+            working_attempts,
+        ) = self._working_screen_state()
+
         record = OcrScreenRecord(
             run_id=self.run_id,
             candidate_record_id=self.candidate_record_id,
             screen_id=screen_id,
             screen_index=screen_index,
-            attempt_index=self.next_attempt_index(
+            attempt_index=self._working_attempt_index(
+                working_attempts,
                 capture_type, screen_index
             ),
             capture_type=capture_type,
@@ -550,8 +637,8 @@ class CandidateOcrBuilder:
             ocr_min_confidence=ocr_min_confidence,
             **projected_fields,
         )
-        if self._aggregator is not None:
-            aggregation_result = self._aggregator.add_screen(record)
+        if working_aggregator is not None:
+            aggregation_result = working_aggregator.add_screen(record)
             record = replace(
                 record,
                 storage_schema_version=STORAGE_SCHEMA_VERSION,
@@ -561,10 +648,23 @@ class CandidateOcrBuilder:
             )
         record = self._apply_similarity(
             record,
+            evaluator=working_similarity_evaluator,
             explicit_reference_screen_id=explicit_reference_screen_id,
         )
-        self._screens.append(record)
-        return record
+        if defer_commit:
+            self._pending_screen_build = _PendingScreenBuild(
+                record,
+                working_aggregator,
+                working_similarity_evaluator,
+                working_attempts,
+            )
+            return record
+        return self._commit_screen_state(
+            record,
+            working_aggregator,
+            working_similarity_evaluator,
+            working_attempts,
+        )
 
     def replace_latest_screen_record(
         self,
@@ -574,6 +674,14 @@ class CandidateOcrBuilder:
         """Attach additive metadata to the just-built canonical record once."""
 
         self._require_active()
+        pending = self._pending_screen_build
+        if pending is not None:
+            if pending.record is not original:
+                raise ValueError(
+                    "only the pending canonical screen record may be replaced"
+                )
+            pending.record = replacement
+            return replacement
         if not self._screens or self._screens[-1] is not original:
             raise ValueError("only the latest canonical screen record may be replaced")
         self._screens[-1] = replacement
@@ -632,15 +740,16 @@ class CandidateOcrBuilder:
         self,
         record: OcrScreenRecord,
         *,
+        evaluator: Optional[CandidateSimilarityEvaluator],
         explicit_reference_screen_id: Optional[str] = None,
     ) -> OcrScreenRecord:
         """Run the sole online R06 call after the final R05 projection."""
 
-        if self._similarity_evaluator is None:
+        if evaluator is None:
             return record
         try:
             by_id, formal_by_index = self._reference_maps()
-            result = self._similarity_evaluator.evaluate(
+            result = evaluator.evaluate(
                 record,
                 by_id,
                 formal_by_index,
@@ -672,8 +781,13 @@ class CandidateOcrBuilder:
             raise ValueError("screen run_id does not match builder")
         if record.candidate_record_id != self.candidate_record_id:
             raise ValueError("screen candidate_record_id does not match builder")
-        if self._aggregator is not None:
-            aggregation_result = self._aggregator.add_screen(record)
+        (
+            working_aggregator,
+            working_similarity_evaluator,
+            working_attempts,
+        ) = self._working_screen_state()
+        if working_aggregator is not None:
+            aggregation_result = working_aggregator.add_screen(record)
             record = replace(
                 record,
                 storage_schema_version=STORAGE_SCHEMA_VERSION,
@@ -683,9 +797,15 @@ class CandidateOcrBuilder:
             )
         record = self._apply_similarity(
             record,
+            evaluator=working_similarity_evaluator,
             explicit_reference_screen_id=explicit_reference_screen_id,
         )
-        self._screens.append(record)
+        self._commit_screen_state(
+            record,
+            working_aggregator,
+            working_similarity_evaluator,
+            working_attempts,
+        )
 
     def finalize(
         self,
@@ -699,6 +819,9 @@ class CandidateOcrBuilder:
         """Create one document, then drop builder references to screen details."""
 
         self._require_active()
+        # A failed/false Store outcome must never make an unsaved screen part
+        # of the terminal candidate.  The committed R05/R06 state is unchanged.
+        self._pending_screen_build = None
         try:
             capture_status = (
                 capture_status

@@ -7,7 +7,11 @@ import weakref
 from dataclasses import replace
 from unittest.mock import patch
 
-from ocr_aggregation import CandidateDocumentAggregator, aggregation_screen_record_fields
+from ocr_aggregation import (
+    CandidateDocumentAggregator,
+    ScreenAggregationResult,
+    aggregation_screen_record_fields,
+)
 from ocr_candidate import CandidateOcrBuilder
 from ocr_normalization import NormalizationBox, normalize_ocr_text
 from ocr_records import (
@@ -45,7 +49,10 @@ def make_r04_screen(identifier, index, texts):
         NormalizationBox("{0}:box:{1}".format(identifier, order), item.text, item.box, order, item.confidence)
         for order, item in enumerate(items)
     )
-    return CandidateOcrBuilder("run", index, candidate_record_id="candidate").build_screen_record(
+    return CandidateOcrBuilder(
+        "run", index, candidate_record_id="candidate",
+        aggregation_mode="disabled", similarity_mode="disabled",
+    ).build_screen_record(
         items, capture_type=CaptureType.FORMAL_SCREEN, is_formal_screen=True,
         screen_index=index, screen_id=identifier, normalization=normalize_ocr_text(boxes),
         ocr_min_confidence=0.85,
@@ -277,6 +284,33 @@ class R05AccountingTests(unittest.TestCase):
         object.__setattr__(failed, "aggregation_status", AggregationStatus.FAILED)
         self.assertEqual(compute_r05_accounting(failed).warning_codes, ("r05_failed",))
 
+    def test_interleaved_r05_classification_buckets_are_a_valid_partition(self):
+        """Production replay: bucket order is local, not a global screen order."""
+
+        current = make_r04_screen(
+            "interleaved", 2,
+            ("待确认开头", "已确认新增内容", "待确认结尾"),
+        )
+        segment_ids = tuple(segment.segment_id for segment in current.segments)
+        result = ScreenAggregationResult(
+            current.screen_id,
+            current.screen_index,
+            AggregationStatus.PARTIAL,
+            ("historical_context_insufficient",),
+            (),
+            (),
+            matched_segment_ids=(),
+            new_segment_ids=(segment_ids[1],),
+            uncertain_segment_ids=(segment_ids[0], segment_ids[2]),
+        )
+
+        projected = with_r05_fields(current, result)
+        accounting = compute_r05_accounting(projected)
+
+        self.assertTrue(accounting.is_verifiable)
+        self.assertEqual(accounting.new_segment_count, 1)
+        self.assertEqual(accounting.uncertain_segment_count, 2)
+
 
 class EffectiveNewTests(unittest.TestCase):
     def test_new_decisions_are_ordered_conservative_and_never_emit_split_merge(self):
@@ -298,6 +332,9 @@ class EffectiveNewTests(unittest.TestCase):
         outcome = evaluate_effective_new(current, context)
         self.assertEqual(outcome.status, EffectiveNewStatus.POSSIBLE)
         self.assertEqual(outcome.decisions[0].reason_code, "source_uncertain")
+        self.assertEqual(outcome.effective_segment_count, 0)
+        self.assertEqual(outcome.possible_segment_count, 1)
+        self.assertFalse(outcome.has_effective_new_text)
 
 
 class OnlineR06IntegrationTests(unittest.TestCase):

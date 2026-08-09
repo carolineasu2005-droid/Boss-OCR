@@ -187,13 +187,13 @@ OCR_TEXT_LENGTH_THRESHOLD = 30
 LOAD_RETRY_WAIT_SECONDS = 1.5
 MAX_LOAD_RETRIES = 3
 MAX_CONSECUTIVE_LOAD_RECOVERIES = 1
-OCR_SCROLL_MIN_STEPS = 100
-OCR_SCROLL_MAX_STEPS = 140
+OCR_SCROLL_MIN_STEPS = 600
+OCR_SCROLL_MAX_STEPS = 1000
 OCR_SETTLE_SECONDS = 0.6
 OCR_CONFIRMATION_SECONDS = 0.7
 OCR_PREVIEW_PATH = Path('logs/ocr_calibration_preview.png')
 R04_RULE_EVALUATION_MODE = "legacy_shadow"
-DYNAMIC_END_CONFIG = DynamicEndConfig()
+DYNAMIC_END_CONFIG = DynamicEndConfig(mode="full")
 
 # R01 candidate-switch verification
 CANDIDATE_SWITCH_MAX_ACTIONS = 2
@@ -211,8 +211,8 @@ CANDIDATE_SWITCH_FAILED = "switch_failed"
 
 # 滚动
 SCROLL_PROBABILITY = 0.8
-SCROLL_MIN_STEPS = 30
-SCROLL_MAX_STEPS = 120
+SCROLL_MIN_STEPS = 600
+SCROLL_MAX_STEPS = 1000
 SCROLL_MAX_TIMES = 3
 
 # ─── 转发功能配置 ────────────────────────────────────
@@ -665,6 +665,46 @@ class RecordedObservationResult:
     load_health: Optional[bool] = None
     ocr_health: Optional[bool] = None
     identity_health: Optional[bool] = None
+    failure_stage: Optional[str] = None
+    validation_code: Optional[str] = None
+    sanitized_error_message: Optional[str] = None
+
+
+_SAFE_RECORDING_VALIDATION_ERRORS = {
+    "aggregation segment classifications are invalid": (
+        "r05_segment_partition_invalid",
+        "aggregation segment classifications are invalid",
+    ),
+    "document occurrence screen is invalid": (
+        "candidate_occurrence_screen_invalid",
+        "document occurrence screen is invalid",
+    ),
+    "similarity projection does not match nested result": (
+        "r06_projection_mismatch",
+        "similarity projection does not match nested result",
+    ),
+    "effective-new boolean does not match confirmed segments": (
+        "r06_effective_new_boolean_mismatch",
+        "effective-new boolean does not match confirmed segments",
+    ),
+}
+
+
+def _safe_recording_error_fields(exc: Exception, failure_stage: str):
+    """Return fixed, OCR-free diagnostics for persistence error context."""
+
+    known = _SAFE_RECORDING_VALIDATION_ERRORS.get(str(exc))
+    if known is not None:
+        validation_code, message = known
+    elif isinstance(exc, ValueError):
+        validation_code, message = "validation_failed", "validation failed"
+    else:
+        validation_code, message = "operation_failed", "operation failed"
+    return {
+        "failure_stage": failure_stage,
+        "validation_code": validation_code,
+        "sanitized_error_message": message,
+    }
 
 
 def create_ocr_record_store():
@@ -757,6 +797,10 @@ def _record_ocr_observation_result(
     observation_identity = id(observation)
     if observation_identity in recorded_observation_ids:
         return RecordedObservationResult(None, False)
+    # One observation is consumed once even when its one build/save fails.
+    recorded_observation_ids[observation_identity] = observation
+    failure_stage = "screen_record_validation"
+    record = None
     try:
         capture_type = (
             capture_type
@@ -800,7 +844,9 @@ def _record_ocr_observation_result(
                 None,
             ),
             confidence_threshold_source="run_manifest",
+            defer_commit=True,
         )
+        failure_stage = "position_classification"
         position_decision = None
         if capture_type in (
             CaptureType.FORMAL_SCREEN,
@@ -852,7 +898,6 @@ def _record_ocr_observation_result(
                     is_formal_screen=True,
                     screen_index=promoted_screen_index,
                 )
-                canonical_record = record
                 is_formal_screen = True
                 screen_index = promoted_screen_index
             if capture_type == CaptureType.POSITION_CONFIRMATION:
@@ -884,8 +929,12 @@ def _record_ocr_observation_result(
             record = current_candidate_builder.replace_latest_screen_record(
                 canonical_record, record,
             )
-        recorded_observation_ids[observation_identity] = observation
+        failure_stage = "store_screen"
         saved = bool(ocr_record_store.save_screen(record))
+        if saved:
+            current_candidate_builder.commit_screen_record(record)
+        else:
+            current_candidate_builder.discard_screen_record(record)
         return RecordedObservationResult(
             record,
             saved,
@@ -896,8 +945,18 @@ def _record_ocr_observation_result(
                 (current_candidate_builder is not None)
                 if position_decision is not None else None
             ),
+            failure_stage=(None if saved else failure_stage),
+            validation_code=(None if saved else "store_save_failed"),
+            sanitized_error_message=(
+                None if saved else "screen save failed"
+            ),
         )
     except Exception as exc:
+        try:
+            current_candidate_builder.discard_screen_record()
+        except Exception:
+            pass
+        error_fields = _safe_recording_error_fields(exc, failure_stage)
         ocr_record_store.save_error(
             type(exc).__name__,
             "record_ocr_observation",
@@ -906,9 +965,19 @@ def _record_ocr_observation_result(
                     current_candidate_builder.candidate_record_id
                 ),
                 "capture_type": str(capture_type),
+                "screen_id": getattr(record, "screen_id", None),
+                **error_fields,
             },
         )
-        return RecordedObservationResult(None, False)
+        return RecordedObservationResult(
+            None,
+            False,
+            failure_stage=error_fields["failure_stage"],
+            validation_code=error_fields["validation_code"],
+            sanitized_error_message=error_fields[
+                "sanitized_error_message"
+            ],
+        )
 
 
 def record_ocr_observation(
@@ -1046,6 +1115,7 @@ def finalize_current_candidate_recording(
             getattr(detection_result, "abort_reason", None)
             or getattr(detection_result, "interrupt_reason", None)
         )
+    failure_stage = "candidate_validation"
     try:
         document = builder.finalize(
             capture_status,
@@ -1054,6 +1124,7 @@ def finalize_current_candidate_recording(
         )
         document = _attach_dynamic_end_summary(document, detection_result)
         if ocr_record_store is not None:
+            failure_stage = "store_candidate"
             ocr_record_store.save_candidate(
                 document,
                 owner_candidate_record_id=builder.candidate_record_id,
@@ -1062,10 +1133,16 @@ def finalize_current_candidate_recording(
     except Exception as exc:
         if ocr_record_store is not None:
             try:
+                error_fields = _safe_recording_error_fields(
+                    exc, failure_stage,
+                )
                 ocr_record_store.save_error(
                     type(exc).__name__,
                     "finalize_candidate",
-                    {"candidate_record_id": builder.candidate_record_id},
+                    {
+                        "candidate_record_id": builder.candidate_record_id,
+                        **error_fields,
+                    },
                 )
             except Exception:
                 pass

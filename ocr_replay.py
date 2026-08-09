@@ -1176,6 +1176,7 @@ def _tolerant_candidate_rebuild(
         metadata=candidate.metadata,
         aggregation_mode="record",
         aggregation_config=config,
+        similarity_mode="disabled",
     )
     projected_by_position: Dict[int, OcrScreenRecord] = {}
     for position, screen in ordered_formal:

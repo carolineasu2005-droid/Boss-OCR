@@ -886,6 +886,26 @@ class SafeFullStorePriorityTests(unittest.TestCase):
         self.assertEqual(result.abort_reason, "store_failed")
         self.assertIsNone(result.dynamic_end_reason)
 
+    def test_full_callback_exception_aborts_before_scroll_or_normal_end(self):
+        callback_calls = []
+        scroll = Mock()
+
+        def callback(_obs, capture_type, _formal, _screen_index):
+            callback_calls.append(capture_type)
+            raise ValueError("private callback detail must not escape")
+
+        detector = self._detector(
+            mode="full", callback=callback, pages=("absent", "absent"),
+            scroll=scroll,
+        )
+        result = detector.detect(single_rule("missing"))
+
+        self.assertEqual(callback_calls, ["formal_screen"])
+        self.assertEqual(result.abort_reason, "unexpected_error")
+        self.assertIsNone(result.dynamic_end_reason)
+        self.assertFalse(result.confirmed_match)
+        scroll.assert_not_called()
+
     def test_safe_rule_hit_no_rule_confirmation_on_store_failure(self):
         """G5: safe/full must not enter rule confirmation when Store failed."""
         callback_calls = []

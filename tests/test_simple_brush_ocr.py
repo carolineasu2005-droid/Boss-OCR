@@ -6986,8 +6986,8 @@ class SimpleBrushOCRTests(unittest.TestCase):
             with self.assertRaises(simple_brush.OCRInterrupted):
                 simple_brush.ocr_wait(0.6)
 
-    def test_ocr_scroll_uses_twenty_times_the_previous_range(self):
-        for steps in (100, 140):
+    def test_ocr_scroll_uses_configured_production_range(self):
+        for steps in (600, 1000):
             with self.subTest(steps=steps):
                 with (
                     patch.object(simple_brush.random, "randint", return_value=steps) as randint,
@@ -6995,7 +6995,7 @@ class SimpleBrushOCRTests(unittest.TestCase):
                 ):
                     simple_brush.ocr_scroll_down()
 
-                randint.assert_called_once_with(100, 140)
+                randint.assert_called_once_with(600, 1000)
                 scroll.assert_called_once_with(-steps)
 
     def test_window_match_rejects_vscode_project_title(self):

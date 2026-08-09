@@ -1346,6 +1346,15 @@ class HistoricalSequenceIndex:
     def positions(self, comparison_key: Sequence[str]) -> Tuple[int, ...]:
         return self._keys.get(tuple(comparison_key), ())
 
+    def fork(self) -> "HistoricalSequenceIndex":
+        """Copy mutable index containers while sharing frozen segment values."""
+
+        clone = object.__new__(type(self))
+        clone.__dict__ = self.__dict__.copy()
+        clone._keys = dict(self._keys)
+        clone._segments = list(self._segments)
+        return clone
+
     def clear(self) -> None:
         self._keys.clear()
         self._segments.clear()
@@ -1673,6 +1682,20 @@ class CandidateDocumentAggregator:
         if code not in self._warnings:
             self._warnings.append(code)
         self._partial = True
+
+    def fork(self) -> "CandidateDocumentAggregator":
+        """Create an isolated working state without deep-copying frozen data."""
+
+        clone = object.__new__(type(self))
+        clone.__dict__ = self.__dict__.copy()
+        clone._document = list(self._document)
+        clone._index = self._index.fork()
+        clone._screens = dict(self._screens)
+        clone._screen_results = dict(self._screen_results)
+        clone._formal_indexes = dict(self._formal_indexes)
+        clone._warnings = list(self._warnings)
+        clone._evidence = list(self._evidence)
+        return clone
 
     def _append(self, segments: Sequence[OcrTextSegment], role: AggregationOccurrenceRole) -> Tuple[str, ...]:
         appended = []
